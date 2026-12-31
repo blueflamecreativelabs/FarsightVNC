@@ -16,7 +16,7 @@ Farsight aims for the polish people expect from native Apple-platform remote-des
 - **Library**: saved computers with live previews, groups, favorites, tags, search, Recents, and **Nearby** Bonjour discovery of Macs with Screen Sharing enabled.
 - **Quick Connect** and **links**: `farsight://` and `vnc://` links from other apps, and `ssh://` addresses in Quick Connect and the CLI, with `?observe=true`, `?ssh-key=`, `?guest=true` and `?vnc-port=`.
 - **Secure connections** through an SSH tunnel (macOS) with a key, ssh-agent or a Keychain-saved password. Farsight shows a new server's fingerprint and asks before trusting it.
-- **Shared clipboard** in both directions, plus manual *Send / Get Clipboard*.
+- **Shared clipboard** in both directions, plus manual *Send / Get Clipboard*. ⌘V pastes on any computer: Farsight sends Ctrl+V to Windows and Shift+Insert to Linux.
 - **Multi-display**: show all displays or a single one (⌃⇧0 … ⌃⇧9), remember the last display, or resize the remote desktop to fit your window.
 - **Adaptive quality**: reduce quality *Always*, *Only When Connecting Remotely* or *Never*, with Lossless / High / Balanced / Low image settings.
 - **Touch & Trackpad cursor modes** on iPhone and iPad: multi-finger taps and drags, two-finger scroll, pinch to zoom, three-finger swipes for Mission Control and Spaces, edge swipes to reveal the Dock and menu bar, Hot Corners, a hardware keyboard and pointer, and a shortcut bar.
