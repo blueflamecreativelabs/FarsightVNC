@@ -92,6 +92,7 @@ public final class AppModel {
             target = .adHoc(SavedScreen(copying: s, host: h, port: p))
         }
         let session = RemoteSession(target: target, credentialStore: credentials, observe: observe, credentials: creds)
+        session.authorizeSavedPasswords = { reason in await SavedPasswordLock.authorize(reason: reason) }
         sessions[session.id] = session
         switch target {
         case .saved(let s): library.markConnected(s.id)
@@ -323,4 +324,5 @@ public enum SettingsKey {
     public static let showShortcutBar = "showShortcutBar"
     public static let confirmDisconnect = "confirmDisconnect"
     public static let threeFingerSwipes = "threeFingerSwipes"
+    public static let requireBiometrics = "requireBiometricsForSavedPasswords"
 }
