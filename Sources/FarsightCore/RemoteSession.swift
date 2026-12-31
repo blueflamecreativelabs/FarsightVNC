@@ -746,14 +746,28 @@ public enum ConnectionErrorCopy {
 public enum ServerText {
     /// Strips control and bidi-override characters, collapses whitespace, and truncates.
     public static func sanitize(_ raw: String, limit: Int) -> String {
-        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.map { u -> Unicode.Scalar in
-            CharacterSet.newlines.contains(u) || u == "\t" ? " " : u
-        }.filter { u in
-            !CharacterSet.controlCharacters.contains(u) && !(0x202A...0x202E).contains(u.value)
-                && !(0x2066...0x2069).contains(u.value) && u.value != 0x200E && u.value != 0x200F
-                && u.value != 0x061C
-        })).split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
-        return cleaned.count > limit ? String(cleaned.prefix(limit)) + "…" : cleaned
+        // Written as plain loops: long chained closures here time out older type checkers.
+        var scalars = String.UnicodeScalarView()
+        for u in raw.unicodeScalars {
+            if CharacterSet.newlines.contains(u) || u == "\t" {
+                scalars.append(" ")
+            } else if !isHidden(u) {
+                scalars.append(u)
+            }
+        }
+        let words = String(scalars).split(separator: " ", omittingEmptySubsequences: true)
+        let cleaned = words.joined(separator: " ")
+        if cleaned.count <= limit { return cleaned }
+        return String(cleaned.prefix(limit)) + "…"
+    }
+
+    /// Control characters and bidirectional overrides/isolates/marks.
+    private static func isHidden(_ u: Unicode.Scalar) -> Bool {
+        if CharacterSet.controlCharacters.contains(u) { return true }
+        switch u.value {
+        case 0x202A...0x202E, 0x2066...0x2069, 0x200E, 0x200F, 0x061C: return true
+        default: return false
+        }
     }
 }
 

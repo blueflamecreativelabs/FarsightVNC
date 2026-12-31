@@ -188,7 +188,7 @@ struct Callout<Accessory: View>: View {
     @ViewBuilder var accessory: Accessory
     @Environment(\.colorSchemeContrast) private var contrast
 
-    init(_ kind: Kind, icon: String, _ text: String, @ViewBuilder accessory: () -> Accessory = { EmptyView() }) {
+    init(_ kind: Kind, icon: String, _ text: String, @ViewBuilder accessory: () -> Accessory) {
         self.kind = kind; self.icon = icon; self.text = text; self.accessory = accessory()
     }
 
@@ -222,6 +222,12 @@ struct Callout<Accessory: View>: View {
         .background(fill, in: shape)
         .overlay { if contrast == .increased { shape.strokeBorder(Color.contrastStroke) } }
         .accessibilityElement(children: .combine)
+    }
+}
+
+extension Callout where Accessory == EmptyView {
+    init(_ kind: Kind, icon: String, _ text: String) {
+        self.init(kind, icon: icon, text) { EmptyView() }
     }
 }
 
