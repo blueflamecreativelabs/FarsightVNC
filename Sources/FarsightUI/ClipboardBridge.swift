@@ -9,9 +9,17 @@ import UIKit
 #endif
 
 /// Two-way clipboard sync between the local pasteboard and a session.
+///
+/// Sync happens only while the session's window is the one the user is working in: a remote
+/// computer can't rewrite the local clipboard behind the user's back (pastejacking), and
+/// what the user copies in other apps isn't streamed to every open session.
 @MainActor @Observable
 final class ClipboardBridge {
     private(set) var lastRemote: String?
+    private(set) var isActive = false
+    /// Remote text that arrived while the window wasn't focused. It is never applied on its
+    /// own: "Get Clipboard" copies it, so a server can't plant text for the user's next paste.
+    private(set) var hasPendingRemote = false
     private weak var session: RemoteSession?
     private var timer: Timer?
     #if os(macOS)
@@ -24,12 +32,21 @@ final class ClipboardBridge {
         self.session = session
         session.onRemoteClipboard = { [weak self, weak session] text in
             guard let self, let session else { return }
+            guard session.sharedClipboard else { return }
             self.lastRemote = text
-            if session.sharedClipboard { self.writeLocal(text) }
+            if self.isActive { self.writeLocal(text); self.hasPendingRemote = false } else { self.hasPendingRemote = true }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
+    }
+
+    /// Call when the session window gains or loses focus (or the app goes to the background).
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        // Coming back: anything the user copied elsewhere meanwhile is newer and is sent.
+        if active { poll() }
     }
 
     func detach() {
@@ -39,7 +56,7 @@ final class ClipboardBridge {
     }
 
     private func poll() {
-        guard let session, session.sharedClipboard, case .connected = session.state else { return }
+        guard isActive, let session, session.sharedClipboard, case .connected = session.state else { return }
         #if os(macOS)
         let current = NSPasteboard.general.changeCount
         #else
@@ -58,6 +75,7 @@ final class ClipboardBridge {
     /// "Get Clipboard": copy the most recent remote clipboard locally.
     func receiveNow() {
         if let lastRemote { writeLocal(lastRemote) }
+        hasPendingRemote = false
     }
 
     /// Password managers mark secrets as concealed/transient (nspasteboard.org); never send those.

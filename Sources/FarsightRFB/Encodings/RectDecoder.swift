@@ -284,8 +284,18 @@ final class RectDecoder: @unchecked Sendable {
 
     static func decodeJPEG(_ data: [UInt8], width: Int, height: Int) -> [UInt32]? {
         #if canImport(ImageIO)
-        guard let src = CGImageSourceCreateWithData(Data(data) as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        // Tight carries baseline JPEG only. Check the SOI marker and pin the type so ImageIO
+        // never routes server bytes to any of its other format parsers.
+        guard data.count >= 4, data[0] == 0xFF, data[1] == 0xD8, data[2] == 0xFF else { return nil }
+        let options = [kCGImageSourceTypeIdentifierHint: "public.jpeg" as CFString,
+                       kCGImageSourceShouldCache: kCFBooleanFalse!] as CFDictionary
+        guard let src = CGImageSourceCreateWithData(Data(data) as CFData, options),
+              let type = CGImageSourceGetType(src) as String?, type == "public.jpeg",
+              CGImageSourceGetCount(src) == 1,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              (props[kCGImagePropertyPixelWidth] as? Int) == width,
+              (props[kCGImagePropertyPixelHeight] as? Int) == height,
+              let image = CGImageSourceCreateImageAtIndex(src, 0, options) else { return nil }
         var px = [UInt32](repeating: 0, count: width * height)
         let info = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         let ok: Bool = px.withUnsafeMutableBytes { buf in

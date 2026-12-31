@@ -11,10 +11,16 @@ public struct SessionView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     let session: RemoteSession
     @State private var started = false
     @State private var clipboard: ClipboardBridge?
     @State private var showStats = false
+    @State private var dismissedUnencryptedHUD = false
+    @State private var explainingUnencrypted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmingDisconnect = false
     /// macOS: send every shortcut (⌘H, ⌘M, ⌘W…) to the remote computer.
     @State private var captureKeyboard = false
@@ -27,6 +33,8 @@ public struct SessionView: View {
 
     public var body: some View {
         content
+            .motion(Motion.rise, value: stateKind)
+            .background(Color.stage.opacity(stateKind == 1 ? 0 : 1))
             .navigationTitle(session.title)
             .toolbar { if session.isConnected { toolbar } }
             .focusedSceneValue(\.activeSession, session)
@@ -35,12 +43,17 @@ public struct SessionView: View {
                 started = true
                 let bridge = ClipboardBridge()
                 bridge.attach(to: session)
+                bridge.setActive(isFrontmost)
                 clipboard = bridge
                 await session.connect()
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { session.checkConnection() }
+                clipboard?.setActive(isFrontmost)
             }
+            #if os(macOS)
+            .onChange(of: controlActiveState) { _, _ in clipboard?.setActive(isFrontmost) }
+            #endif
             .onDisappear {
                 clipboard?.detach()
                 saveThumbnail()
@@ -59,16 +72,27 @@ public struct SessionView: View {
             #endif
     }
 
+    /// Clipboard sync runs only while this session is what the user is looking at.
+    private var isFrontmost: Bool {
+        #if os(macOS)
+        return controlActiveState == .key && scenePhase != .background
+        #else
+        return scenePhase == .active
+        #endif
+    }
+
     @ViewBuilder private var content: some View {
         switch session.state {
         case .idle, .connecting:
             VStack(spacing: Space.l) {
                 BrandMark(size: 56).foregroundStyle(Color.horizon)
-                    .symbolEffect(.pulse, options: .repeating)
+                    .modifier(Rising())
                 if case .connecting(let m) = session.state {
                     Text(m).font(.callout).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
                 }
-                ProgressView().tint(.white)
+                // The rising mark is the progress cue; with Reduce Motion it's still, so show
+                // a conventional indicator instead.
+                if reduceMotion { ProgressView().tint(.white) }
                 Button("Cancel") { session.cancel(); dismiss() }
                     .buttonStyle(.bordered).tint(.white)
                     .keyboardShortcut(.cancelAction)
@@ -79,6 +103,7 @@ public struct SessionView: View {
         case .needsCredentials(let needsUser, let message):
             CredentialPrompt(host: session.target.displayName, needsUsername: needsUser, message: message,
                              initialUsername: session.screen.username, canRemember: session.target.isSaved,
+                             unencrypted: session.isUnencryptedRemote,
                              submit: { user, pass, remember in
                                  Task { await session.connect(username: user, password: pass, remember: remember) }
                              }, cancel: { dismiss() })
@@ -98,20 +123,38 @@ public struct SessionView: View {
                                 cancel: { dismiss() })
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .disconnected(let message):
-            ContentUnavailableView {
-                Label(message == nil ? "Disconnected" : "Couldn't Stay Connected",
-                      systemImage: message == nil ? "sun.horizon" : "exclamationmark.triangle")
-            } description: {
-                Text(message ?? "You disconnected from \(session.title).")
-            } actions: {
-                Button("Reconnect") { Task { await session.connect() } }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                if case .saved(let s) = session.target {
-                    Button("Edit Computer…") { model.edit(model.library.screen(id: s.id) ?? s); dismiss() }
+            // Stays on the stage (no jump to a white window) with the brand mark set.
+            ScrollIfNeeded {
+                VStack(spacing: Space.l) {
+                    BrandMark(size: 56).foregroundStyle(.white.opacity(0.45))
+                        .overlay(alignment: .bottomTrailing) {
+                            if message != nil {
+                                Image(systemName: "exclamationmark.circle.fill").font(.title3)
+                                    .foregroundStyle(Color.warningText, Color.stage)
+                                    .offset(x: 6, y: 4).accessibilityHidden(true)
+                            }
+                        }
+                    Text(message == nil ? "Disconnected" : "Couldn't Stay Connected").font(.title2.bold())
+                    Text(message ?? "You disconnected from \(session.title).")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    HStack(spacing: Space.m) {
+                        Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                        if case .saved(let s) = session.target {
+                            Button("Edit Computer…") { model.edit(model.library.screen(id: s.id) ?? s); dismiss() }
+                        }
+                        Button("Reconnect") { Task { await session.connect() } }
+                            .buttonStyle(.borderedProminent).tint(Color.horizon).foregroundStyle(Color.stage)
+                            .keyboardShortcut(.defaultAction)
+                    }
+                    .buttonStyle(.bordered)
                 }
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                .padding(Space.xl)
+                .frame(maxWidth: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.stage)
+            .environment(\.colorScheme, .dark)
         case .connected:
             VStack(spacing: 0) {
                 RemoteDisplay(session: session, captureKeyboard: $captureKeyboard,
@@ -132,7 +175,19 @@ public struct SessionView: View {
                 }
             }
             .background(Color.stage)
-            .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            // The remote screen rises into view: the moment the brand is named after.
+            .transition(reduceMotion ? .opacity
+                        : .asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
+        }
+    }
+
+    /// Changes only when the kind of screen changes, so the rise animates once per transition.
+    private var stateKind: Int {
+        switch session.state {
+        case .idle, .connecting: return 0
+        case .needsCredentials, .needsSSHPassword, .needsHostKeyApproval: return 1
+        case .connected: return 2
+        case .disconnected: return 3
         }
     }
 
@@ -142,11 +197,41 @@ public struct SessionView: View {
             if session.viewOnly {
                 HUDCapsule { Label("Observing: your input isn't sent", systemImage: "eye") }
             }
+            if session.isUnencryptedRemote && !UnencryptedWarnings.isDismissed(session.screen.address) && !dismissedUnencryptedHUD {
+                HUDCapsule {
+                    Button { explainingUnencrypted = true } label: {
+                        Label { Text("Not encrypted") } icon: {
+                            Image(systemName: "lock.open").foregroundStyle(Color.warningText)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Explains the risk and how to protect this session")
+                    .popover(isPresented: $explainingUnencrypted) {
+                        VStack(alignment: .leading, spacing: Space.m) {
+                            Text(UnencryptedNotice.text).fixedSize(horizontal: false, vertical: true)
+                            Button("Don't Warn Again for \(session.target.displayName)") {
+                                UnencryptedWarnings.dismiss(session.screen.address)
+                                explainingUnencrypted = false
+                                dismissedUnencryptedHUD = true
+                            }
+                        }
+                        .padding(Space.l)
+                        .frame(maxWidth: 360)
+                        .presentationCompactAdaptation(.popover)
+                    }
+                    Button { dismissedUnencryptedHUD = true } label: {
+                        Image(systemName: "xmark").frame(minWidth: HUDCapsule<EmptyView>.dismissTarget, minHeight: HUDCapsule<EmptyView>.dismissTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("Hide for this session")
+                    .padding(.vertical, -Space.m)
+                }
+            }
             #if os(macOS)
             if captureKeyboard {
                 HUDCapsule {
                     Label("All shortcuts go to \(session.title)", systemImage: "keyboard")
-                    Text("Press ⌃⌥⌘ to release").foregroundStyle(.secondary)
+                    Text("Press and let go of ⌃⌥⌘ to release").foregroundStyle(.secondary)
                 }
             }
             #endif
@@ -154,18 +239,27 @@ public struct SessionView: View {
                 HUDCapsule {
                     Image(systemName: "arrow.up.doc")
                     Text(status).lineLimit(2)
-                    Button { session.clearTransferStatus() } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.borderless).accessibilityLabel("Dismiss")
+                    Button { session.clearTransferStatus() } label: {
+                        Image(systemName: "xmark").frame(minWidth: HUDCapsule<EmptyView>.dismissTarget, minHeight: HUDCapsule<EmptyView>.dismissTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("Dismiss")
+                    .padding(.vertical, -Space.m)
                 }
             }
         }
         .padding(.top, Space.s)
-        .animation(Motion.overlay, value: session.viewOnly)
-        .animation(Motion.overlay, value: captureKeyboard)
+        .motion(Motion.overlay, value: session.viewOnly)
+        .motion(Motion.overlay, value: captureKeyboard)
+        .motion(Motion.overlay, value: dismissedUnencryptedHUD)
+        .motion(Motion.overlay, value: session.transferStatus)
     }
 
     private func requestDisconnect() {
-        if confirmDisconnect { confirmingDisconnect = true } else { disconnectNow() }
+        // Locking or logging out the remote computer always asks, even with confirmation off:
+        // a window-close click shouldn't be able to end someone's remote session unannounced.
+        if confirmDisconnect || session.screen.disconnectAction != .nothing { confirmingDisconnect = true }
+        else { disconnectNow() }
     }
 
     private func disconnectNow() {
@@ -258,7 +352,7 @@ struct StatsOverlay: View {
             if !top.isEmpty { row("Encodings", top.map { "\($0.key)" }.joined(separator: ", ")) }
         }
         .padding(Space.s)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .hudBackground(in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 
@@ -305,5 +399,18 @@ public struct SessionCommands: Commands {
             }
             .disabled(session?.isConnected != true)
         }
+    }
+}
+
+/// Per-computer "Don't warn again" choices for the Not encrypted notice.
+enum UnencryptedWarnings {
+    private static let key = "dismissedUnencryptedWarnings"
+    static func isDismissed(_ address: String) -> Bool {
+        (UserDefaults.standard.stringArray(forKey: key) ?? []).contains(address.lowercased())
+    }
+    static func dismiss(_ address: String) {
+        var list = UserDefaults.standard.stringArray(forKey: key) ?? []
+        if !list.contains(address.lowercased()) { list.append(address.lowercased()) }
+        UserDefaults.standard.set(list, forKey: key)
     }
 }

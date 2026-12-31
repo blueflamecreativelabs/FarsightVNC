@@ -34,8 +34,18 @@ struct FarsightApp: App {
                             .navigationBarTitleDisplayMode(.inline)
                     }
                     .environment(model)
+                    .alert("Farsight", isPresented: Binding(get: { model.alertMessage != nil },
+                                                            set: { if !$0 { model.alertMessage = nil } })) {
+                        Button("OK") { model.alertMessage = nil }
+                    } message: { Text(model.alertMessage ?? "") }
                 }
                 .onOpenURL { url in
+                    // The confirmation sheet can't appear over a session; don't leave it to pop
+                    // up later, out of context.
+                    guard active == nil else {
+                        model.alertMessage = "Finish your current session before opening another link."
+                        return
+                    }
                     if let session = model.open(url: url) { active = ActiveSession(session: session) }
                 }
         }

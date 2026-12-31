@@ -283,10 +283,17 @@ func continuousRectPath(in rect: CGRect, radius r: CGFloat) -> CGPath {
 
 // MARK: - Rendering
 
-enum Variant { case fullBleed, macOS, mark }
+enum Variant {
+    case fullBleed, macOS, mark
+    /// iOS 18+ dark appearance: the artwork without its sky, on transparency (the system
+    /// supplies the dark backdrop), so the coral rim and screen stay crisp on dark Home Screens.
+    case darkFullBleed
+    /// iOS 18+ tinted appearance: the white glyph on black; the system maps luminance to tint.
+    case tinted
+}
 
 func render(_ variant: Variant, size px: Int) -> CGImage {
-    let opaque = variant == .fullBleed
+    let opaque = variant == .fullBleed || variant == .tinted
     let info: UInt32 = opaque ? CGImageAlphaInfo.noneSkipLast.rawValue
                               : CGImageAlphaInfo.premultipliedLast.rawValue
     let c = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
@@ -302,6 +309,26 @@ func render(_ variant: Variant, size px: Int) -> CGImage {
     switch variant {
     case .fullBleed:
         drawArtwork(c, Detail(unitsPerPixel: 1 / s))
+
+    case .darkFullBleed:
+        let d = Detail(unitsPerPixel: 1 / s)
+        drawAtmosphere(c)
+        drawScreen(c, d)
+        drawPlanet(c)
+        drawRim(c, d, color: rimColor, glow: true)
+
+    case .tinted:
+        c.setFillColor(CGColor(gray: 0, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: unit, height: unit))
+        let inset: CGFloat = 0.62 // the glyph sits in the icon's safe area
+        c.translateBy(x: unit * (1 - inset) / 2, y: unit * (1 - inset) / 2 + unit * 0.02)
+        c.scaleBy(x: inset, y: inset)
+        let bounds = CGRect(x: 50, y: screenRect.minY - 6,
+                            width: unit - 100, height: (crestY + arcSagitta + 14) - (screenRect.minY - 6))
+        let fit = (unit * 0.94) / max(bounds.width, bounds.height)
+        c.translateBy(x: unit / 2, y: unit / 2)
+        c.scaleBy(x: fit, y: fit)
+        c.translateBy(x: -bounds.midX, y: -bounds.midY)
+        drawMark(c, Detail(unitsPerPixel: 1 / (s * fit * inset)))
 
     case .macOS:
         // macOS grid: 824 body centered on 1024, nudged up to leave room for the shadow.
@@ -402,9 +429,15 @@ writeJSON(["info": info], to: xcassets.appendingPathComponent("Contents.json"))
 // AppIcon: single-size iOS entry plus every macOS slot.
 let appicon = xcassets.appendingPathComponent("AppIcon.appiconset")
 writePNG(master, to: appicon.appendingPathComponent("AppIcon-iOS-1024.png"))
-var images: [[String: Any]] = [[
-    "filename": "AppIcon-iOS-1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024",
-]]
+writePNG(render(.darkFullBleed, size: 1024), to: appicon.appendingPathComponent("AppIcon-iOS-1024-dark.png"))
+writePNG(render(.tinted, size: 1024), to: appicon.appendingPathComponent("AppIcon-iOS-1024-tinted.png"))
+var images: [[String: Any]] = [
+    ["filename": "AppIcon-iOS-1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"],
+    ["filename": "AppIcon-iOS-1024-dark.png", "idiom": "universal", "platform": "ios", "size": "1024x1024",
+     "appearances": [["appearance": "luminosity", "value": "dark"]]],
+    ["filename": "AppIcon-iOS-1024-tinted.png", "idiom": "universal", "platform": "ios", "size": "1024x1024",
+     "appearances": [["appearance": "luminosity", "value": "tinted"]]],
+]
 let iconset = out.appendingPathComponent("AppIcon.iconset")
 try? fm.removeItem(at: iconset)
 for pt in [16, 32, 128, 256, 512] {
@@ -430,7 +463,7 @@ func colorEntry(_ hex: UInt32, dark: Bool) -> [String: Any] {
     if dark { e["appearances"] = [["appearance": "luminosity", "value": "dark"]] }
     return e
 }
-writeJSON(["colors": [colorEntry(0xC4502A, dark: false), colorEntry(0xFF8A5B, dark: true)], "info": info],
+writeJSON(["colors": [colorEntry(0xB8431F, dark: false), colorEntry(0xFF8A5B, dark: true)], "info": info],
           to: xcassets.appendingPathComponent("AccentColor.colorset/Contents.json"))
 writeJSON(["colors": [colorEntry(0x0E1020, dark: false), colorEntry(0x0E1020, dark: true)], "info": info],
           to: xcassets.appendingPathComponent("LaunchBackground.colorset/Contents.json"))

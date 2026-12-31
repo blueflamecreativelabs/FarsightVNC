@@ -44,6 +44,12 @@ final class RemoteDisplayNSView: NSView {
     var onCaptureChange: (Bool) -> Void = { _ in }
     var onCloseRequest: () -> Void = {}
     private var resignObserver: NSObjectProtocol?
+    /// The remote button the primary mouse button is currently pressing (1, or 4 for ⌃-click).
+    private var primaryBit: UInt8 = 0
+    /// The window's close button, routed through `onCloseRequest` while the session is shown.
+    private weak var closeButton: NSButton?
+    private weak var originalCloseTarget: AnyObject?
+    private var originalCloseAction: Selector?
 
     /// Shortcuts that belong to Farsight unless the user captures the keyboard.
     static let appShortcuts: Set<String> = ["q", "w", "`", "h", "m", ",", "n", "k"]
@@ -62,9 +68,36 @@ final class RemoteDisplayNSView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        // Hand the close button back before leaving the window, but only if it is still ours
+        // (another display view may have taken it over in the meantime).
+        if let closeButton, closeButton.target === self {
+            closeButton.target = originalCloseTarget
+            closeButton.action = originalCloseAction
+        }
+        closeButton = nil
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
+        // The red close button goes through the same Disconnect confirmation as ⌘W.
+        if let button = window?.standardWindowButton(.closeButton), button.target !== self {
+            // If another display view still holds the button (SwiftUI can insert the new view
+            // before removing the old one), inherit its saved original rather than the view.
+            if let other = button.target as? RemoteDisplayNSView {
+                originalCloseTarget = other.originalCloseTarget
+                originalCloseAction = other.originalCloseAction
+                other.closeButton = nil
+            } else {
+                originalCloseTarget = button.target
+                originalCloseAction = button.action
+            }
+            button.target = self
+            button.action = #selector(closeButtonPressed(_:))
+            closeButton = button
+        }
         window?.acceptsMouseMovedEvents = true
         // Removed (and nil-ed) whenever the view leaves its window, so no deinit cleanup needed.
         if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
@@ -76,6 +109,8 @@ final class RemoteDisplayNSView: NSView {
         }
     }
 
+
+    @objc private func closeButtonPressed(_ sender: Any?) { onCloseRequest() }
 
     func render(image: CGImage?, visible: RFBRect, frameCount: Int) {
         guard let image else { return }
@@ -149,12 +184,19 @@ final class RemoteDisplayNSView: NSView {
     }
 
     override func mouseDown(with e: NSEvent) {
+        releaseChordArmed = false
         window?.makeFirstResponder(self)
         // Control-click acts as right click, like on a Mac.
-        buttons |= e.modifierFlags.contains(.control) ? 4 : 1
+        primaryBit = e.modifierFlags.contains(.control) ? 4 : 1
+        buttons |= primaryBit
         sendPointer(e)
     }
-    override func mouseUp(with e: NSEvent) { buttons &= ~5; sendPointer(e) }
+    override func mouseUp(with e: NSEvent) {
+        // Release only what this button pressed, so a held right button stays down.
+        buttons &= ~primaryBit
+        primaryBit = 0
+        sendPointer(e)
+    }
     override func rightMouseDown(with e: NSEvent) { buttons |= 4; sendPointer(e) }
     override func rightMouseUp(with e: NSEvent) { buttons &= ~4; sendPointer(e) }
     override func otherMouseDown(with e: NSEvent) { buttons |= 2; sendPointer(e) }
@@ -233,6 +275,7 @@ final class RemoteDisplayNSView: NSView {
     }
 
     override func keyDown(with e: NSEvent) {
+        releaseChordArmed = false
         if let existing = pressedKeys[e.keyCode], e.isARepeat {
             session?.key(existing, down: true)
             return
@@ -262,10 +305,12 @@ final class RemoteDisplayNSView: NSView {
             if mods == [.command, .shift] && ["o", "r"].contains(key) { return false }
         }
         guard let k = keysym(for: e) else { return false }
+        releaseChordArmed = false
         session?.key(k, down: true)
         session?.key(k, down: false)
         return true
     }
+    private var releaseChordArmed = false
 
     override func flagsChanged(with e: NSEvent) {
         let new = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -281,17 +326,23 @@ final class RemoteDisplayNSView: NSView {
                 session?.key(sym, down: new.contains(flag))
             }
         }
-        // ⌃⌥⌘ pressed together (and nothing else) releases keyboard capture.
-        if captureAll && new.intersection([.command, .control, .option, .shift]) == [.command, .control, .option] {
+        // ⌃⌥⌘ pressed together and let go, with no other key in between, releases keyboard
+        // capture. Acting on release (not press) keeps ⌃⌥⌘-something shortcuts working.
+        let held = new.intersection([.command, .control, .option, .shift])
+        modifierState = new
+        guard captureAll else { releaseChordArmed = false; return }
+        if held == [.command, .control, .option] && pressedKeys.isEmpty { releaseChordArmed = true }
+        else if !held.isSubset(of: [.command, .control, .option]) { releaseChordArmed = false }
+        if held.isEmpty && releaseChordArmed {
+            releaseChordArmed = false
             releaseEverything()
             onCaptureChange(false)
-            return
         }
-        modifierState = new
     }
 
     /// Releases held modifiers, keys and buttons, so the remote never gets a stuck key.
     private func releaseEverything() {
+        releaseChordArmed = false
         let commandKey = session?.screen.effectiveCommandKey ?? .meta
         var keys = [KeySym.shiftL, KeySym.controlL, KeySym.altL, commandKey.leftKeysym]
         keys += pressedKeys.values

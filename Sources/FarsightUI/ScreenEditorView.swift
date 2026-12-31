@@ -42,7 +42,7 @@ struct ScreenEditorView: View {
                             #endif
                         if !screen.host.isEmpty && !hostIsValid {
                             Label("Enter a host name or IP address.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.caption).foregroundStyle(Color.warningText)
                         }
                     }
                     Picker("Platform", selection: Binding(get: { screen.platform }, set: { setPlatform($0) })) {
@@ -55,13 +55,13 @@ struct ScreenEditorView: View {
                         ForEach(AuthMethod.allCases) { Text($0.displayName).tag($0) }
                     }
                     if screen.authMethod == .macUser {
-                        TextField("Account name", text: $screen.username).autocorrectionDisabled()
+                        TextField("Account name", text: $screen.username).autocorrectionDisabled().textContentType(.username)
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             #endif
                     }
                     if screen.authMethod != .none {
-                        SecureField("Password", text: $password, prompt: Text("Saved in your Keychain"))
+                        SecureField("Password", text: $password, prompt: Text("Saved in your Keychain")).textContentType(.password)
                             .onChange(of: password) { passwordEdited = true }
                     }
                 } header: { Text("Sign In") } footer: {
@@ -82,7 +82,7 @@ struct ScreenEditorView: View {
                             Text("Password").tag(true)
                         }
                         if screen.ssh.usePassword {
-                            SecureField("SSH password", text: $sshPassword, prompt: Text("Saved in your Keychain"))
+                            SecureField("SSH password", text: $sshPassword, prompt: Text("Saved in your Keychain")).textContentType(.password)
                                 .onChange(of: sshPassword) { sshPasswordEdited = true }
                         } else {
                             Picker("Key", selection: $screen.ssh.keyName) {
@@ -92,11 +92,21 @@ struct ScreenEditorView: View {
                         }
                         if !sshIsValid {
                             Label("Check the SSH host and user name.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.caption).foregroundStyle(Color.warningText)
                         }
                     }
                 } header: { Text("Secure Connection") } footer: {
                     Text("Encrypts the session with SSH, for connecting over the internet. On a Mac, turn on Remote Login in System Settings › General › Sharing. Farsight asks you to confirm a server's identity the first time.")
+                }
+                #else
+                if screen.ssh.enabled {
+                    // Synced from a Mac: SSH tunnels aren't available here, so let the user
+                    // see why it can't connect and choose to connect directly instead.
+                    Section {
+                        Toggle("Connect through SSH (Mac only)", isOn: $screen.ssh.enabled)
+                    } header: { Text("Secure Connection") } footer: {
+                        Text("This computer was set up on a Mac to connect through an SSH tunnel, which Farsight can't do on this device. Turn this off to connect directly, ideally over a VPN. Your Mac keeps its tunnel settings until you save this change.")
+                    }
                 }
                 #endif
 
@@ -144,7 +154,7 @@ struct ScreenEditorView: View {
                             .autocorrectionDisabled()
                         if !macIsValid {
                             Label("Enter a MAC address like a4:83:e7:12:34:56.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.caption).foregroundStyle(Color.warningText)
                         }
                     }
                 }
@@ -197,6 +207,14 @@ struct QuickConnectView: View {
         return model.library.recents.filter { q.isEmpty || $0.host.lowercased().contains(q) }.prefix(5).map { $0 }
     }
 
+    static var quickConnectHint: String {
+        #if os(macOS)
+        "A host, host:port, vnc://user@host:port or ssh://user@host"
+        #else
+        "A host, host:port or vnc://user@host:port"
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -212,7 +230,7 @@ struct QuickConnectView: View {
                         #endif
                         .onSubmit(connect)
                 } footer: {
-                    Text(verbatim: "A host, host:port, vnc://user@host:port or ssh://user@host")
+                    Text(verbatim: Self.quickConnectHint)
                 }
                 if !suggestions.isEmpty {
                     Section("Recent") {
@@ -259,6 +277,8 @@ struct CredentialPrompt: View {
     let initialUsername: String
     let canRemember: Bool
     var title: String? = nil
+    /// The VNC session itself isn't encrypted (no SSH tunnel): say so before a password is typed.
+    var unencrypted = false
     let submit: (String?, String, Bool) -> Void
     let cancel: () -> Void
     @State private var username = ""
@@ -267,22 +287,25 @@ struct CredentialPrompt: View {
     @FocusState private var field: Field?
     enum Field { case user, password }
 
+    @ScaledMetric(relativeTo: .largeTitle) private var iconSize: CGFloat = 40
+
     var body: some View {
+        ScrollIfNeeded { form }
+    }
+
+    private var form: some View {
         VStack(spacing: Space.m) {
-            Image(systemName: "lock.desktopcomputer").font(.system(size: 40)).foregroundStyle(.secondary)
+            Image(systemName: "lock.desktopcomputer").font(.system(size: iconSize)).foregroundStyle(.secondary)
             Text(title ?? (needsUsername ? "Sign in to \(host)" : "Enter the VNC password for \(host)"))
                 .font(.headline).multilineTextAlignment(.center)
-            if let message {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(.red)
-                    .padding(Space.s)
-                    .background(.red.opacity(0.1), in: RoundedRectangle(cornerRadius: Radius.sm))
-            }
+            if let message { Callout(.danger, icon: "exclamationmark.triangle.fill", message) }
+            if unencrypted { UnencryptedNotice() }
             if needsUsername {
                 TextField("Account name", text: $username).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                    .textContentType(.username)
                     .focused($field, equals: .user).onSubmit { field = .password }
             }
-            SecureField("Password", text: $password).textFieldStyle(.roundedBorder)
+            SecureField("Password", text: $password).textFieldStyle(.roundedBorder).textContentType(.password)
                 .focused($field, equals: .password).onSubmit(go)
             if canRemember { Toggle("Remember in Keychain", isOn: $remember) }
             HStack {
@@ -301,6 +324,22 @@ struct CredentialPrompt: View {
     private func go() { submit(needsUsername ? username : nil, password, remember && canRemember) }
 }
 
+/// Explains that a session without an SSH tunnel can be watched or impersonated on the network.
+struct UnencryptedNotice: View {
+    var body: some View {
+        Callout(.warning, icon: "lock.open.trianglebadge.exclamationmark", Self.text)
+    }
+
+    /// What to do differs by platform: SSH tunnels exist only in Farsight for Mac.
+    static var text: String {
+        #if os(macOS)
+        "This connection isn't encrypted, and this computer isn't on your local network. Someone along the way could watch the screen, or pose as this computer to capture your password. Turn on an SSH tunnel in this computer's settings, or use a VPN."
+        #else
+        "This connection isn't encrypted, and this computer isn't on your local network. Someone along the way could watch the screen, or pose as this computer to capture your password. Connect through a VPN such as Tailscale or WireGuard."
+        #endif
+    }
+}
+
 /// First contact with an SSH server: show its fingerprints before trusting it.
 struct HostKeyApprovalView: View {
     let prompt: HostKeyPrompt
@@ -308,6 +347,10 @@ struct HostKeyApprovalView: View {
     let cancel: () -> Void
 
     var body: some View {
+        ScrollIfNeeded { content }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             Label("Verify \(prompt.host)", systemImage: "key.viewfinder").font(.headline)
             Text("Farsight hasn't connected to this SSH server before. Compare the fingerprint with the one shown on the server (run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there) before trusting it.")
@@ -322,8 +365,9 @@ struct HostKeyApprovalView: View {
             .background(.quaternary, in: RoundedRectangle(cornerRadius: Radius.sm))
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
-                Button("Trust and Connect", action: approve).keyboardShortcut(.defaultAction)
+                // Return must never trust a key: Cancel is the default, trusting takes a click.
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.defaultAction)
+                Button("Trust and Connect", action: approve).buttonStyle(.bordered)
             }
         }
         .padding(Space.xl)

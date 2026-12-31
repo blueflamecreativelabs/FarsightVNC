@@ -21,16 +21,39 @@ public struct LibrarySnapshot: Codable, Sendable, Equatable {
     /// IDs of deleted computers and groups, with deletion time, so a merge with another
     /// device's older copy doesn't bring them back. Pruned after 90 days.
     public var tombstones: [UUID: Date] = [:]
+    /// "Clear Recents" as a last-writer-wins register: recents connected before
+    /// `recentsClearedAt` are hidden everywhere; `recentsClearedChangedAt` orders clear vs. undo.
+    public var recentsClearedAt: Date?
+    public var recentsClearedChangedAt: Date?
+    /// Entries in the file that couldn't be decoded (not persisted). Non-zero means the file
+    /// holds data this build would lose by saving, so the library backs it up first.
+    public var droppedEntries = 0
     public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case version, screens, groups, recents, tombstones, recentsClearedAt, recentsClearedChangedAt
+    }
+
+    public static func == (a: LibrarySnapshot, b: LibrarySnapshot) -> Bool {
+        a.version == b.version && a.screens == b.screens && a.groups == b.groups && a.recents == b.recents
+            && a.tombstones == b.tombstones && a.recentsClearedAt == b.recentsClearedAt
+            && a.recentsClearedChangedAt == b.recentsClearedChangedAt
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = ((try? c.decodeIfPresent(Int.self, forKey: .version)) ?? nil) ?? 1
         // Lossy arrays: one damaged entry must not cost the user every other computer.
-        screens = (try? c.decodeIfPresent([Lossy<SavedScreen>].self, forKey: .screens))?.compactMap(\.value) ?? []
-        groups = (try? c.decodeIfPresent([Lossy<ScreenGroup>].self, forKey: .groups))?.compactMap(\.value) ?? []
-        recents = (try? c.decodeIfPresent([Lossy<RecentConnection>].self, forKey: .recents))?.compactMap(\.value) ?? []
+        let rawScreens = (try? c.decodeIfPresent([Lossy<SavedScreen>].self, forKey: .screens)) ?? []
+        let rawGroups = (try? c.decodeIfPresent([Lossy<ScreenGroup>].self, forKey: .groups)) ?? []
+        let rawRecents = (try? c.decodeIfPresent([Lossy<RecentConnection>].self, forKey: .recents)) ?? []
+        screens = rawScreens.compactMap(\.value)
+        groups = rawGroups.compactMap(\.value)
+        recents = rawRecents.compactMap(\.value)
+        droppedEntries = (rawScreens.count - screens.count) + (rawGroups.count - groups.count)
         tombstones = ((try? c.decodeIfPresent([UUID: Date].self, forKey: .tombstones)) ?? nil) ?? [:]
+        recentsClearedAt = (try? c.decodeIfPresent(Date.self, forKey: .recentsClearedAt)) ?? nil
+        recentsClearedChangedAt = (try? c.decodeIfPresent(Date.self, forKey: .recentsClearedChangedAt)) ?? nil
     }
 
     /// Combines two copies of the library, keeping the newer edit of each computer and honouring
@@ -51,11 +74,26 @@ public struct LibrarySnapshot: Codable, Sendable, Equatable {
             if let deleted = out.tombstones[id], deleted >= s.modifiedAt { return nil }
             return s
         }
-        var groupIDs = Set<UUID>()
-        out.groups = (a.groups + b.groups).filter { out.tombstones[$0.id] == nil && groupIDs.insert($0.id).inserted }
+        var groupsByID: [UUID: ScreenGroup] = [:]
+        for g in a.groups + b.groups {
+            if let existing = groupsByID[g.id], existing.modifiedAt >= g.modifiedAt { continue }
+            groupsByID[g.id] = g
+        }
+        var groupSeen = Set<UUID>()
+        out.groups = (a.groups + b.groups).map(\.id).compactMap { id in
+            guard groupSeen.insert(id).inserted, let g = groupsByID[id] else { return nil }
+            if let deleted = out.tombstones[id], deleted >= g.modifiedAt { return nil }
+            return g
+        }
+        // The newer clear/undo wins.
+        let aChanged = a.recentsClearedChangedAt ?? .distantPast, bChanged = b.recentsClearedChangedAt ?? .distantPast
+        let winner = aChanged >= bChanged ? a : b
+        out.recentsClearedAt = winner.recentsClearedAt
+        out.recentsClearedChangedAt = winner.recentsClearedChangedAt
+        let cutoff = out.recentsClearedAt ?? .distantPast
         var recentKeys = Set<String>()
         out.recents = (a.recents + b.recents).sorted { $0.connectedAt > $1.connectedAt }
-            .filter { recentKeys.insert("\($0.host):\($0.port)").inserted }
+            .filter { $0.connectedAt > cutoff && recentKeys.insert("\($0.host):\($0.port)").inserted }
             .prefix(Library.maxRecents).map { $0 }
         return out
     }
@@ -86,11 +124,15 @@ public final class Library {
     public private(set) var issue: Issue?
     /// The last save failed (disk full, permissions…); edits are kept in memory.
     public private(set) var saveError: String?
+    /// Some entries couldn't be read and the original file was copied aside before saving.
+    public private(set) var recoveryNotice: String?
     public var searchText = ""
 
     public nonisolated static let maxRecents = 25
     private let fileURL: URL?
     private var tombstones: [UUID: Date] = [:]
+    private var recentsClearedAt: Date?
+    private var recentsClearedChangedAt: Date?
     @ObservationIgnored private var watcher: LibraryFileWatcher?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
 
@@ -204,18 +246,28 @@ public final class Library {
 
     public func toggleFavorite(_ id: UUID) { edit(id) { $0.isFavorite.toggle() } }
 
+    /// Usage bookkeeping. It doesn't bump `modifiedAt`: merges keep whole records by newest
+    /// edit, and a connect on one device must not override a settings change made on another.
     public func markConnected(_ id: UUID, display: Int? = nil) {
-        edit(id) { s in
-            s.lastConnectedAt = Date()
-            if let display, s.rememberDisplay { s.lastDisplay = display }
-        }
+        guard let i = screens.firstIndex(where: { $0.id == id }) else { return }
+        screens[i].lastConnectedAt = Date()
+        if let display, screens[i].rememberDisplay { screens[i].lastDisplay = display }
+        save()
     }
 
-    public func addGroup(_ group: ScreenGroup) { groups.append(group); tombstones[group.id] = nil; save() }
+    public func addGroup(_ group: ScreenGroup) {
+        var g = group
+        g.modifiedAt = Date()
+        groups.removeAll { $0.id == g.id }
+        groups.append(g)
+        tombstones[g.id] = nil
+        save()
+    }
 
     public func renameGroup(_ id: UUID, to name: String) {
         guard let i = groups.firstIndex(where: { $0.id == id }) else { return }
         groups[i].name = name
+        groups[i].modifiedAt = Date()
         save()
     }
 
@@ -243,29 +295,60 @@ public final class Library {
 
     public func move(_ screenID: UUID, to group: UUID?) { edit(screenID) { $0.groupID = group } }
 
-    public func addRecent(host: String, port: UInt16, username: String?, viaSSH: Bool = false) {
+    public func addRecent(host: String, port: UInt16, username: String?, viaSSH: Bool = false, vncPort: UInt16? = nil) {
         recents.removeAll { $0.host == host && $0.port == port }
-        recents.insert(RecentConnection(host: host, port: port, username: username, connectedAt: Date(), viaSSH: viaSSH), at: 0)
+        recents.insert(RecentConnection(host: host, port: port, username: username, connectedAt: Date(),
+                                        viaSSH: viaSSH, vncPort: vncPort), at: 0)
         if recents.count > Self.maxRecents { recents.removeLast(recents.count - Self.maxRecents) }
         save()
     }
 
+    /// What `clearRecents` removed, for Undo.
+    public struct ClearedRecents: Equatable, Sendable {
+        public var recents: [RecentConnection]
+        var previousClearedAt: Date?
+    }
+
     @discardableResult
-    public func clearRecents() -> [RecentConnection] {
-        let old = recents
+    public func clearRecents() -> ClearedRecents {
+        let old = ClearedRecents(recents: recents, previousClearedAt: recentsClearedAt)
+        let now = Date()
+        // Cover entries stamped slightly in the future by another device's clock, but never so
+        // far ahead that new connections stay hidden.
+        recentsClearedAt = min(max(now, recents.map(\.connectedAt).max() ?? now), now.addingTimeInterval(300))
         recents.removeAll()
+        recentsClearedChangedAt = now
         save()
         return old
     }
 
-    public func restoreRecents(_ list: [RecentConnection]) { recents = list; save() }
+    public func restoreRecents(_ cleared: ClearedRecents) {
+        // Keep anything connected during the undo window, then the restored list.
+        var seen = Set(recents.map { "\($0.host):\($0.port)" })
+        recents += cleared.recents.filter { seen.insert("\($0.host):\($0.port)").inserted }
+        recents.sort { $0.connectedAt > $1.connectedAt }
+        if recents.count > Self.maxRecents { recents.removeLast(recents.count - Self.maxRecents) }
+        recentsClearedAt = cleared.previousClearedAt
+        recentsClearedChangedAt = Date()
+        save()
+    }
 
     /// Promotes a recent connection to a saved computer.
     @discardableResult
     public func save(recent: RecentConnection, name: String? = nil) -> SavedScreen {
         var s = SavedScreen(name: name ?? recent.host, host: recent.host, port: recent.port)
-        s.username = recent.username ?? ""
-        s.authMethod = recent.username == nil ? .vncPassword : .macUser
+        if recent.viaSSH {
+            // Keep the tunnel: saving an SSH recent must not turn it into a clear-text computer.
+            s.port = recent.vncPort ?? 5900
+            s.ssh.enabled = true
+            s.ssh.host = recent.host
+            s.ssh.port = recent.port
+            s.ssh.username = recent.username ?? ""
+            s.authMethod = .vncPassword
+        } else {
+            s.username = recent.username ?? ""
+            s.authMethod = recent.username == nil ? .vncPassword : .macUser
+        }
         upsert(s)
         return s
     }
@@ -275,11 +358,13 @@ public final class Library {
     public var snapshot: LibrarySnapshot {
         var s = LibrarySnapshot()
         s.screens = screens; s.groups = groups; s.recents = recents; s.tombstones = tombstones
+        s.recentsClearedAt = recentsClearedAt; s.recentsClearedChangedAt = recentsClearedChangedAt
         return s
     }
 
     private func apply(_ snap: LibrarySnapshot) {
         screens = snap.screens; groups = snap.groups; recents = snap.recents; tombstones = snap.tombstones
+        recentsClearedAt = snap.recentsClearedAt; recentsClearedChangedAt = snap.recentsClearedChangedAt
     }
 
     public func replace(with snapshot: LibrarySnapshot) {
@@ -295,17 +380,41 @@ public final class Library {
 
     /// Merges computers and groups from an export, skipping IDs that already exist.
     /// Entries with unusable hosts or SSH settings are dropped rather than imported.
+    ///
+    /// An export is a file from anywhere, so imported computers don't inherit privileges that
+    /// only the user should grant: which stored SSH key to use, and clipboard sharing.
     public func importJSON(_ data: Data) throws -> Int {
+        guard !isReadOnly else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: "The library is read-only right now, so nothing was imported."])
+        }
         let incoming = try JSONDecoder().decode(LibrarySnapshot.self, from: data)
         let known = Set(screens.map(\.id)), knownGroups = Set(groups.map(\.id))
-        groups += incoming.groups.filter { !knownGroups.contains($0.id) }
+        let now = Date()
+        // Importing is an explicit choice: it revives anything deleted since the export.
+        for var g in incoming.groups where !knownGroups.contains(g.id) {
+            g.modifiedAt = now
+            tombstones[g.id] = nil
+            groups.append(g)
+        }
+        // Skip computers already here (same id, or same name and address).
+        let knownAddresses = Set(screens.map { "\($0.name)\u{0}\($0.address)" })
         let new = incoming.screens.filter { s in
-            !known.contains(s.id)
+            !known.contains(s.id) && !knownAddresses.contains("\(s.name)\u{0}\(s.address)")
                 && (s.host.isEmpty ? s.bonjourName != nil : SSHValidation.isValidHost(s.host))
                 && (!s.ssh.enabled || (SSHValidation.isValidUsername(s.ssh.username)
                                        && (s.ssh.host.isEmpty || SSHValidation.isValidHost(s.ssh.host))))
         }
-        screens += new
+        for var s in new {
+            // A fresh id: Keychain secrets are keyed by id, so an imported entry must never
+            // inherit another computer's saved password.
+            s.id = UUID()
+            s.ssh.keyName = nil
+            s.sharedClipboard = false
+            s.ssh.uploadDirectory = SSHTunnelSettings().uploadDirectory
+            s.modifiedAt = now
+            tombstones[s.id] = nil
+            screens.append(s)
+        }
         save()
         return new.count
     }
@@ -344,6 +453,7 @@ public final class Library {
         case .snapshot(let snap):
             apply(snap)
             issue = snap.version > LibrarySnapshot.currentVersion ? .newerVersion(snap.version) : nil
+            if snap.droppedEntries > 0 { preserveOriginal(of: fileURL, dropped: snap.droppedEntries) }
         case .placeholder:
             issue = .downloading
             try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
@@ -364,10 +474,25 @@ public final class Library {
         }
     }
 
+    /// Copies a file with unreadable entries aside, so the next save can't silently lose them.
+    private func preserveOriginal(of url: URL, dropped: Int) {
+        let backup = url.deletingLastPathComponent()
+            .appendingPathComponent("Library.partial-\(Int(Date().timeIntervalSince1970)).json")
+        let copied = (try? FileManager.default.copyItem(at: url, to: backup)) != nil
+        let what = dropped == 1 ? "1 entry" : "\(dropped) entries"
+        recoveryNotice = copied
+            ? "\(what) in your library couldn't be read (perhaps saved by a newer Farsight). The original file was kept as \(backup.lastPathComponent)."
+            : "\(what) in your library couldn't be read, and a backup couldn't be made. Changes won't be saved until you restart Farsight."
+        if !copied { issue = .unreadable(backup: nil) }
+    }
+
+    public func dismissRecoveryNotice() { recoveryNotice = nil }
+
     /// Picks up edits made by another device or process.
     public func reloadFromDisk() {
         guard let fileURL else { return }
         if case .snapshot(let disk) = Self.read(fileURL), disk.version <= LibrarySnapshot.currentVersion {
+            if disk.droppedEntries > 0 && recoveryNotice == nil { preserveOriginal(of: fileURL, dropped: disk.droppedEntries) }
             let merged = LibrarySnapshot.merge(snapshot, disk)
             if merged != snapshot { apply(merged) }
             if issue == .downloading { issue = nil }
@@ -385,13 +510,24 @@ public final class Library {
 
     private func save() {
         guard let fileURL, !isReadOnly else { return }
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let local = snapshot
         var coordError: NSError?
         var writeError: Error?
+        var mergedResult: LibrarySnapshot?
+        var unreadableOnDisk = 0
         // Read-merge-write under coordination so two devices (or windows) never clobber each other.
         NSFileCoordinator(filePresenter: watcher).coordinate(writingItemAt: fileURL, options: .forMerging, error: &coordError) { u in
             var merged = local
             if case .snapshot(let disk) = Self.readUncoordinated(u), disk.version <= LibrarySnapshot.currentVersion {
+                if disk.droppedEntries > 0 && recoveryNotice == nil {
+                    // Another device wrote entries this build can't read: keep a copy before
+                    // the merged write drops them.
+                    unreadableOnDisk = disk.droppedEntries
+                    let backup = u.deletingLastPathComponent()
+                        .appendingPathComponent("Library.partial-\(Int(Date().timeIntervalSince1970)).json")
+                    if (try? FileManager.default.copyItem(at: u, to: backup)) == nil { writeError = CocoaError(.fileWriteUnknown); return }
+                }
                 merged = LibrarySnapshot.merge(local, disk)
             }
             do {
@@ -399,7 +535,13 @@ public final class Library {
                 enc.outputFormatting = [.prettyPrinted, .sortedKeys]
                 try enc.encode(merged).write(to: u, options: [.atomic])
             } catch { writeError = error }
-            if merged != local { Task { @MainActor [weak self] in self?.apply(merged) } }
+            mergedResult = merged
+        }
+        // Apply synchronously so a later mutation in the same turn isn't overwritten by a
+        // stale asynchronous apply.
+        if let mergedResult, mergedResult != local { apply(mergedResult) }
+        if unreadableOnDisk > 0 {
+            recoveryNotice = "\(unreadableOnDisk == 1 ? "1 entry" : "\(unreadableOnDisk) entries") from another device couldn't be read here. The original file was kept next to your library."
         }
         saveError = (coordError ?? writeError).map { "Couldn't save your library: \($0.localizedDescription)" }
     }

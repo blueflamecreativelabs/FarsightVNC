@@ -42,6 +42,7 @@ public struct SCPUpload: Sendable {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent(SSHTunnel.directoryPrefix + "scp-" + UUID().uuidString.prefix(8), isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        StagingOwner.mark(dir)
         defer { try? fm.removeItem(at: dir) }
         var keyPath: String?
         if let privateKey {
