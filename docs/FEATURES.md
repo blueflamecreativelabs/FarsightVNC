@@ -1,6 +1,6 @@
 # Feature matrix
 
-This matrix comes from a feature survey of a commercial Apple-platform VNC client (Edovia's *Screens 5*). It maps each capability to its status in Farsight. Some of that client's features ride on proprietary Apple Screen Sharing extensions or on hosted services. Those are marked accordingly, along with the open approach Farsight takes or plans.
+This matrix lists the capabilities expected of a full-featured Apple-platform VNC client and maps each to its status in Farsight. Some of them usually depend on proprietary Apple Screen Sharing extensions or on hosted services. Those are marked accordingly, along with the open approach Farsight takes or plans.
 
 Legend: ✅ implemented · 🟡 partial · 🗺️ roadmap · 🔒 relies on a proprietary protocol or service (open alternative noted)
 
@@ -8,7 +8,7 @@ Legend: ✅ implemented · 🟡 partial · 🗺️ roadmap · 🔒 relies on a p
 
 | Capability | Status | Notes |
 |---|---|---|
-| Saved screens ("Custom Screens"): host, IP, port | ✅ | `SavedScreen`, persisted as JSON. Tolerant decoding for forward compatibility |
+| Saved screens: host, IP, port | ✅ | `SavedScreen`, persisted as JSON. Tolerant decoding for forward compatibility |
 | Groups | ✅ | Create, delete, move, drag-and-drop onto a sidebar group |
 | Favorites, tags, search | ✅ | Favorites sort first. Search matches name, host and tags |
 | Recents / temporary links | ✅ | Quick Connect and URL connections are kept (max 25) and can be promoted to saved screens |
@@ -19,7 +19,7 @@ Legend: ✅ implemented · 🟡 partial · 🗺️ roadmap · 🔒 relies on a p
 | Multiple simultaneous sessions | ✅ | One window per session on macOS |
 | SSH tunnel | ✅ macOS · 🗺️ iOS | macOS drives the system OpenSSH client (`~/.ssh/config`, agent, strict known_hosts with in-app fingerprint approval, Keychain-saved passwords via askpass). iOS needs an embedded SSH stack (swift-nio-ssh) |
 | Named SSH keys | ✅ | Imported into the Keychain, selectable per screen or via `?ssh-key=` |
-| Account-based remote access relay | 🔒 / 🗺️ | The commercial client uses its own hosted relay. Today use SSH, Tailscale, WireGuard or port forwarding. A self-hostable *Farsight Relay* is on the roadmap |
+| Account-based remote access relay | 🔒 / 🗺️ | This usually needs a vendor-hosted relay. Today use SSH, Tailscale, WireGuard or port forwarding. A self-hostable *Farsight Relay* is on the roadmap |
 | Tailscale device listing | 🗺️ | Tailscale addresses already work in Quick Connect. API-based device import is planned |
 | Wake-on-LAN | ✅ | Per-screen MAC address, plus `farsight wake` (not in the reference app) |
 

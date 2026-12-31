@@ -7,8 +7,6 @@ An open-source VNC / Screen Sharing client for Mac, iPhone, iPad and Apple Visio
 
 Farsight aims for the polish people expect from native Apple-platform remote-desktop apps: a library of your computers, automatic discovery, Mac-account sign-in, touch and trackpad cursor modes, a shared clipboard, multi-display selection and SSH tunneling. Every byte of the protocol stack is open and auditable.
 
-> Farsight is an independent project. It is not affiliated with, endorsed by, or connected to Edovia Inc. or its *Screens* app. All product names are trademarks of their respective owners.
-
 ## Highlights
 
 - **Pure-Swift RFB engine** (`FarsightRFB`): RFB 3.3 / 3.7 / 3.8, plus Apple's 3.889 handshake. It decodes **Tight (incl. JPEG), ZRLE, Hextile, Zlib, RRE, CopyRect and Raw**, and supports the Cursor, DesktopSize, ExtendedDesktopSize, LastRect, DesktopName and **Extended Clipboard (UTF-8)** pseudo-encodings. No C VNC library.

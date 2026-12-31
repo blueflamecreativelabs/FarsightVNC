@@ -57,7 +57,7 @@ public enum AuthMethod: String, Codable, Sendable, CaseIterable, Identifiable {
     }
 }
 
-/// When to trade image fidelity for responsiveness (Screens calls this Adaptive Quality / Compression).
+/// When to trade image fidelity for responsiveness.
 public enum QualityMode: String, Codable, Sendable, CaseIterable, Identifiable {
     case always
     case onlyWhenRemote
