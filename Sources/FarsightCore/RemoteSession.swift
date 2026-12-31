@@ -602,6 +602,24 @@ public final class RemoteSession: Identifiable {
 
     public func type(_ text: String) { enqueue(.type(text)) }
 
+    /// Handles ⌘V for computers where Super+V doesn't paste. Windows pastes on Ctrl+V; X11
+    /// desktops on Shift+Insert, which xterm, GTK and Qt apps all honour (Ctrl+V is "literal
+    /// next" in terminals). The held ⌘ key is lifted around the chord so it can't turn it into
+    /// a different shortcut. Returns false for Macs, where ⌘V itself pastes.
+    public func pasteOnRemote() -> Bool {
+        let chord: (key: UInt32, modifier: UInt32)
+        switch screen.platform {
+        case .mac: return false
+        case .windows: chord = (0x76, KeySym.controlL) // v
+        case .linux, .raspberryPi, .other: chord = (KeySym.insert, KeySym.shiftL)
+        }
+        let command = screen.effectiveCommandKey.leftKeysym
+        enqueue(.key(command, down: false))
+        enqueue(.tap(chord.key, modifiers: [chord.modifier]))
+        enqueue(.key(command, down: true))
+        return true
+    }
+
     /// Releases held keys and mouse buttons (focus loss, app switch).
     public func releaseAll(keys: [UInt32]) { enqueue(.release(keys)) }
 
