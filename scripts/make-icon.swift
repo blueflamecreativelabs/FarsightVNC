@@ -70,6 +70,8 @@ struct Detail {
     let unitsPerPixel: CGFloat
     var tiny: Bool { unitsPerPixel >= 16 }      // <= 64 px of artwork
     var micro: Bool { unitsPerPixel >= 32 }     // <= 32 px of artwork
+    /// The 16 px Mac icon (~13 px of artwork): thin strokes, no glow, more glass showing.
+    var nano: Bool { unitsPerPixel >= 48 }
 }
 
 func planetPath(expandedBy e: CGFloat = 0) -> CGPath {
@@ -132,7 +134,7 @@ func drawAtmosphere(_ c: CGContext) {
 }
 
 func drawScreen(_ c: CGContext, _ d: Detail) {
-    let frame = max(36, 1.5 * d.unitsPerPixel)
+    let frame = d.nano ? 1.0 * d.unitsPerPixel : max(36, 1.5 * d.unitsPerPixel)
     let outer = roundedRect(screenRect, screenCorner)
     let innerRect = screenRect.insetBy(dx: frame, dy: frame)
     let inner = roundedRect(innerRect, max(8, screenCorner - frame))
@@ -188,14 +190,14 @@ func drawPlanet(_ c: CGContext) {
 /// Strokes the horizon rim with a gradient that fades at the ends and peaks at the crest.
 func drawRim(_ c: CGContext, _ d: Detail, baseWidth: CGFloat = 14,
              color: (CGFloat, CGFloat) -> CGColor, glow: Bool) {
-    let width = max(baseWidth, 1.25 * d.unitsPerPixel)
+    let width = d.nano ? 1.0 * d.unitsPerPixel : max(baseWidth, 1.25 * d.unitsPerPixel)
     let margin: CGFloat = d.tiny ? 40 : 56
     let stroked = rimPath(margin: margin).copy(strokingWithWidth: width, lineCap: .round,
                                                lineJoin: .round, miterLimit: 1)
     // tuple: (position 0...1 across width, intensity 0...1)
     let stops: [(CGFloat, CGFloat)] = [(0, 0), (0.12, 0.55), (0.34, 0.9), (0.5, 1), (0.66, 0.9), (0.88, 0.55), (1, 0)]
     let g = gradient(stops.map { (color($0.1, $0.0), $0.0) })
-    if glow {
+    if glow && !d.nano {
         c.saveGState()
         c.setShadow(offset: .zero, blur: max(28, 2 * d.unitsPerPixel), color: coral.cg(0.9))
         c.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -224,7 +226,11 @@ func rimColor(intensity t: CGFloat, position _: CGFloat) -> CGColor {
 func drawArtwork(_ c: CGContext, _ d: Detail) {
     drawBackground(c, d)
     drawAtmosphere(c)
+    // At 16 px, lift the screen so more glass shows above the planet.
+    c.saveGState()
+    if d.nano { c.translateBy(x: 0, y: -40) }
     drawScreen(c, d)
+    c.restoreGState()
     drawPlanet(c)
     drawRim(c, d, color: rimColor, glow: true)
 }
@@ -232,7 +238,7 @@ func drawArtwork(_ c: CGContext, _ d: Detail) {
 /// The glyph: arc plus screen, white on transparent, fitted into the square canvas.
 func drawMark(_ c: CGContext, _ d: Detail) {
     let white = CGColor(gray: 1, alpha: 1)
-    let frame: CGFloat = 44
+    let frame: CGFloat = 38
     let outer = roundedRect(screenRect, screenCorner)
     let inner = roundedRect(screenRect.insetBy(dx: frame, dy: frame), screenCorner - frame)
 
@@ -242,7 +248,7 @@ func drawMark(_ c: CGContext, _ d: Detail) {
     c.setBlendMode(.clear)
     c.addPath(planetPath(expandedBy: 34)); c.fillPath()
     c.setBlendMode(.normal)
-    drawRim(c, d, baseWidth: 30,
+    drawRim(c, d, baseWidth: 38,
             color: { t, _ in CGColor(gray: 1, alpha: min(1, t * 1.4)) }, glow: false)
     c.endTransparencyLayer()
 }
@@ -314,13 +320,24 @@ func render(_ variant: Variant, size px: Int) -> CGImage {
         let d = Detail(unitsPerPixel: 1 / s)
         drawAtmosphere(c)
         drawScreen(c, d)
+        // Calm the mist bezel so it isn't the brightest thing on a dark Home Screen.
+        c.saveGState()
+        c.addPath(roundedRect(screenRect, screenCorner)); c.setFillColor(CGColor(gray: 0, alpha: 0.15)); c.fillPath()
+        c.restoreGState()
         drawPlanet(c)
+        // Let the planet melt into the system's dark backdrop instead of a navy dome.
+        c.saveGState()
+        c.setBlendMode(.destinationOut)
+        c.drawLinearGradient(gradient([(CGColor(gray: 0, alpha: 0), 0), (CGColor(gray: 0, alpha: 1), 1)]),
+                             start: CGPoint(x: 0, y: crestY + (unit - crestY) * 0.6), end: CGPoint(x: 0, y: unit), options: [])
+        c.restoreGState()
         drawRim(c, d, color: rimColor, glow: true)
 
     case .tinted:
         c.setFillColor(CGColor(gray: 0, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: unit, height: unit))
-        let inset: CGFloat = 0.62 // the glyph sits in the icon's safe area
-        c.translateBy(x: unit * (1 - inset) / 2, y: unit * (1 - inset) / 2 + unit * 0.02)
+        let inset: CGFloat = 0.76 // the glyph sits in the icon's safe area
+        // Slightly above centre: the optical centre of an icon.
+        c.translateBy(x: unit * (1 - inset) / 2, y: unit * (1 - inset) / 2 - unit * 0.015)
         c.scaleBy(x: inset, y: inset)
         let bounds = CGRect(x: 50, y: screenRect.minY - 6,
                             width: unit - 100, height: (crestY + arcSagitta + 14) - (screenRect.minY - 6))
@@ -328,6 +345,17 @@ func render(_ variant: Variant, size px: Int) -> CGImage {
         c.translateBy(x: unit / 2, y: unit / 2)
         c.scaleBy(x: fit, y: fit)
         c.translateBy(x: -bounds.midX, y: -bounds.midY)
+        // Three tonal planes for the system tint: glass, planet, and the white glyph.
+        c.saveGState()
+        c.addPath(roundedRect(screenRect.insetBy(dx: 38, dy: 38), screenCorner - 38)); c.clip()
+        c.addPath(planetPath(expandedBy: 34)); c.addRect(CGRect(x: 0, y: 0, width: unit, height: unit)); c.clip(using: .evenOdd)
+        c.setFillColor(CGColor(gray: 0.35, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: unit, height: unit))
+        c.restoreGState()
+        c.saveGState()
+        c.addPath(planetPath()); c.clip()
+        c.drawLinearGradient(gradient([(CGColor(gray: 0.12, alpha: 1), 0), (CGColor(gray: 0, alpha: 1), 1)]),
+                             start: CGPoint(x: 0, y: crestY), end: CGPoint(x: 0, y: crestY + 220), options: [])
+        c.restoreGState()
         drawMark(c, Detail(unitsPerPixel: 1 / (s * fit * inset)))
 
     case .macOS:

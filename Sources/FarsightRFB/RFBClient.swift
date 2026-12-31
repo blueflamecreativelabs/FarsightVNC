@@ -16,6 +16,9 @@ public struct RFBConfiguration: Sendable, Equatable {
     public var shared: Bool = true
     /// Drop all keyboard, pointer and clipboard input (observe mode).
     public var viewOnly: Bool = false
+    /// Fetch the server's clipboard when it announces new text. Off when sharing is off, so
+    /// the text isn't transferred at all.
+    public var receiveClipboard: Bool = true
     /// Preferred rectangle encodings, most preferred first.
     public var encodings: [RFBEncoding] = RFBEncoding.defaultPreference
     /// Tight JPEG quality 0–9, or nil to request lossless only.
@@ -683,7 +686,7 @@ public actor RFBClient {
         } else if flags & ExtClip.peek != 0 {
             try await sendExtendedClipboard(flags: ExtClip.notify | (localClipboard == nil ? 0 : ExtClip.text), payload: [])
         } else if flags & ExtClip.notify != 0 {
-            if flags & ExtClip.text != 0, !configuration.viewOnly {
+            if flags & ExtClip.text != 0, !configuration.viewOnly, configuration.receiveClipboard {
                 try await sendExtendedClipboard(flags: ExtClip.request | ExtClip.text, payload: [])
             }
         } else if flags & ExtClip.provide != 0 {

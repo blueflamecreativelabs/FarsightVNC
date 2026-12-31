@@ -14,6 +14,7 @@ public struct LibraryView: View {
     @State private var selection: SidebarItem? = .all
     @State private var newGroupName = ""
     @State private var isAddingGroup = false
+    @State private var renamingGroup: ScreenGroup?
     /// Called when a session should be presented (a window on macOS, full screen on iOS).
     let present: (RemoteSession) -> Void
 
@@ -35,7 +36,9 @@ public struct LibraryView: View {
                     ForEach(library.groups) { g in
                         Label(g.name, systemImage: g.symbolName).tag(SidebarItem.group(g.id))
                             .contextMenu {
-                                Button("Delete Group…", role: .destructive) { model.deleteGroup(g.id) }
+                                Button("Rename Group…") { renamingGroup = g; newGroupName = g.name }
+                                // Deleting offers Undo (and keeps the computers), so no confirmation.
+                                Button("Delete Group", role: .destructive) { model.deleteGroup(g.id) }
                             }
                             .dropDestination(for: String.self) { ids, _ in
                                 for id in ids.compactMap(UUID.init) { library.move(id, to: g.id) }
@@ -63,7 +66,7 @@ public struct LibraryView: View {
                     }
                     .keyboardShortcut("k", modifiers: .command)
                     .help("Connect to an address without saving it (⌘K)")
-                    Button { model.newScreen() } label: { Label("New Computer", systemImage: "plus") }
+                    Button { model.newScreen() } label: { Label("Add Computer", systemImage: "plus") }
                         .keyboardShortcut("n", modifiers: .command)
                         .help("Add a computer to your library (⌘N)")
                 }
@@ -83,6 +86,16 @@ public struct LibraryView: View {
         }
         .sheet(item: $model.pendingLink) { link in
             LinkConfirmationView(link: link, present: present).environment(model)
+        }
+        .alert("Rename Group", isPresented: Binding(get: { renamingGroup != nil }, set: { if !$0 { renamingGroup = nil } })) {
+            TextField("Name", text: $newGroupName)
+            Button("Rename") {
+                if let g = renamingGroup, !newGroupName.trimmingCharacters(in: .whitespaces).isEmpty {
+                    library.renameGroup(g.id, to: newGroupName)
+                }
+                renamingGroup = nil; newGroupName = ""
+            }
+            Button("Cancel", role: .cancel) { renamingGroup = nil; newGroupName = "" }
         }
         .alert("New Group", isPresented: $isAddingGroup) {
             TextField("Name", text: $newGroupName)
@@ -168,7 +181,7 @@ struct EmptyLibraryView: View {
     @Environment(AppModel.self) private var model
     var body: some View {
         ContentUnavailableView {
-            Label { Text("Nothing on the horizon yet") } icon: { BrandMark(size: 64).foregroundStyle(.secondary) }
+            Label { Text("Nothing on the horizon yet") } icon: { HorizonMark(size: 40).foregroundStyle(.secondary) }
         } description: {
             Text("Add a computer you want to reach, or connect to one by its address.")
         } actions: {
@@ -192,10 +205,10 @@ struct ScreenGrid<Empty: View>: View {
             empty
         } else {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 300), spacing: Space.xl)], spacing: Space.xl) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: cardMin, maximum: 340), spacing: gutter)], spacing: gutter) {
                     ForEach(screens) { s in
                         Button { connect(s) } label: {
-                            ScreenCard(screen: s, isSelected: selected == s.id || focused == s.id,
+                            ScreenCard(screen: s, isSelected: selected == s.id, isFocused: focused == s.id,
                                        isOnline: model.nearby.computers.contains { $0.name == s.bonjourName || "\($0.name).local".lowercased() == s.host.lowercased() })
                         }
                         .buttonStyle(.plain)
@@ -207,8 +220,8 @@ struct ScreenGrid<Empty: View>: View {
                         .accessibilityAction(named: "Connect in Observe Mode") { present(model.makeSession(.saved(s), observe: true)) }
                     }
                 }
-                .padding(Space.xl)
-                .frame(maxWidth: 1400)
+                .padding(gutter)
+                .frame(maxWidth: Size.contentMax)
                 .frame(maxWidth: .infinity)
             }
             #if os(macOS)
@@ -220,13 +233,26 @@ struct ScreenGrid<Empty: View>: View {
     }
 
     private func connect(_ s: SavedScreen) { present(model.makeSession(.saved(s))) }
+
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    private var compact: Bool { sizeClass == .compact }
+    #else
+    private var compact: Bool { false }
+    #endif
+    /// Two columns fit a phone; wide windows get roomier gutters.
+    private var cardMin: CGFloat { compact ? 150 : 240 }
+    private var gutter: CGFloat { compact ? Space.l : Space.xl }
 }
 
 struct ScreenCard: View {
     let screen: SavedScreen
     var isSelected = false
+    var isFocused = false
     var isOnline = false
     @State private var hovering = false
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .caption) private var dotSize: CGFloat = 8
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let thumbs = ThumbnailStore.shared
 
@@ -241,6 +267,9 @@ struct ScreenCard: View {
                     .overlay(RoundedRectangle(cornerRadius: Self.inner, style: .continuous).strokeBorder(.separator, lineWidth: 0.5))
                     .overlay(RoundedRectangle(cornerRadius: Self.inner, style: .continuous)
                         .strokeBorder(Color.accentColor, lineWidth: isSelected ? 2 : 0))
+                    // Keyboard focus: an offset ring, distinct from click selection.
+                    .overlay(RoundedRectangle(cornerRadius: Self.inner + 3, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(isFocused ? 0.6 : 0), lineWidth: 3).padding(-4))
                 if screen.ssh.enabled {
                     #if os(macOS)
                     Image(systemName: "lock.shield.fill").font(.caption).foregroundStyle(.white)
@@ -248,23 +277,26 @@ struct ScreenCard: View {
                         .accessibilityLabel("Secured with SSH")
                     #else
                     Label("Needs Mac", systemImage: "lock.shield")
-                        .font(.caption2.weight(.semibold)).foregroundStyle(.white)
+                        .font(.caption2.weight(.semibold))
                         .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
-                        .background(.black.opacity(0.55), in: Capsule()).padding(Space.s)
+                        .hudBackground(in: Capsule()).padding(Space.s)
                         .accessibilityLabel("Uses an SSH tunnel, which needs Farsight for Mac")
                     #endif
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                if isOnline {
-                    Circle().fill(Color.online).frame(width: 6, height: 6).accessibilityLabel("Available nearby")
-                }
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     Text(screen.name.isEmpty ? screen.address : screen.name).font(.headline).lineLimit(1)
                     Text(screen.address).font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
-                    if let last = screen.lastConnectedAt {
+                    if isOnline {
+                        // Shape plus words, not colour alone.
+                        Label { Text("Nearby") } icon: {
+                            Circle().fill(Color.online).frame(width: dotSize, height: dotSize)
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                    } else if let last = screen.lastConnectedAt {
                         Text("Last connected \(last, format: .relative(presentation: .named))")
-                            .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 0)
@@ -277,7 +309,13 @@ struct ScreenCard: View {
         .padding(Self.padding)
         .background(RoundedRectangle(cornerRadius: Radius.concentric(inner: Self.inner, padding: Self.padding), style: .continuous)
             .fill(.background.secondary)
-            .shadow(color: .black.opacity(hovering ? 0.15 : 0), radius: 8, y: 2))
+            .shadow(color: .black.opacity(hovering && colorScheme == .light ? 0.15 : 0), radius: 8, y: 2)
+            // Shadows vanish on dark backgrounds: lift with a hairline instead.
+            .overlay(RoundedRectangle(cornerRadius: Radius.concentric(inner: Self.inner, padding: Self.padding), style: .continuous)
+                .strokeBorder(Color.primary.opacity(hovering && colorScheme == .dark ? 0.18 : 0), lineWidth: 1)))
+        #if os(visionOS)
+        .hoverEffect(.highlight)
+        #endif
         .scaleEffect(hovering && !reduceMotion ? 1.02 : 1)
         .motion(Motion.hover, value: hovering)
         .onHover { hovering = $0 }
@@ -363,13 +401,14 @@ struct RecentsList: View {
                     ComputerRow(platform: .other, title: r.port == 5900 ? r.host : "\(r.host):\(r.port)",
                                 subtitle: r.connectedAt.formatted(.relative(presentation: .named)),
                                 badge: r.viaSSH ? "lock.shield" : nil) {
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
                     }
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
                     Button("Connect") { connect(r) }
-                    Button("Save to Library…") { model.edit(model.library.save(recent: r)) }
+                    // Opens the editor; nothing is added until the user saves.
+                    Button("Save to Library…") { model.edit(model.library.screen(from: r)) }
                 }
             }
             .toolbar { Button("Clear Recents") { model.clearRecents() } }
@@ -377,8 +416,16 @@ struct RecentsList: View {
     }
 
     private func connect(_ r: RecentConnection) {
-        if r.viaSSH, let u = ConnectionURL(string: "ssh://\(r.username.map { "\($0)@" } ?? "")\(r.host):\(r.port)\(r.vncPort.map { "?vnc-port=\($0)" } ?? "")") {
-            present(model.open(u))
+        if r.viaSSH {
+            // IPv6 literals need brackets in a URL. Never fall back to a direct connection:
+            // that would silently drop the tunnel.
+            let host = r.host.contains(":") ? "[\(r.host)]" : r.host
+            let user = r.username.map { "\($0.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? $0)@" } ?? ""
+            if let u = ConnectionURL(string: "ssh://\(user)\(host):\(r.port)\(r.vncPort.map { "?vnc-port=\($0)" } ?? "")") {
+                present(model.open(u))
+            } else {
+                model.alertMessage = "Couldn't open the SSH connection to \(r.host)."
+            }
         } else {
             present(model.makeSession(.address(host: r.host, port: r.port)))
         }
@@ -486,19 +533,18 @@ struct LinkConfirmationView: View {
             }
             .font(.callout)
             if !link.isSaved && link.screen.ssh.enabled {
-                Label("Farsight won't offer your SSH keys to this server; you'll be asked for a password if it needs one.", systemImage: "key")
-                    .font(.caption).foregroundStyle(.secondary)
+                Callout(.info, icon: "key", "Farsight won't offer your SSH keys to this server; you'll be asked for a password if it needs one.")
             }
             if !link.screen.ssh.enabled && NetworkLocality.needsEncryptionWarning(link.screen.host) { UnencryptedNotice() }
             if link.url.password != nil && !link.isSaved {
-                Label("The link contains a password. Links can be seen by others; prefer saving the computer instead.", systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(Color.warningText)
+                Callout(.warning, icon: "exclamationmark.triangle.fill", "The link contains a password. Links can be seen by others; prefer saving the computer instead.")
             }
             HStack {
                 Spacer()
                 // A link is untrusted input: Return cancels, connecting takes a deliberate click.
                 Button("Cancel", role: .cancel) { model.pendingLink = nil; dismiss() }
                     .keyboardShortcut(.defaultAction)
+                    .background(EscapeKey { model.pendingLink = nil; dismiss() })
                 Button("Connect") {
                     dismiss()
                     if let s = model.confirmPendingLink(id: link.id) { present(s) }

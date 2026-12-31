@@ -13,6 +13,12 @@ public struct SessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.openWindow) private var openWindow
+    @State private var choosingUploads = false
+    #endif
+    #if os(iOS) || os(visionOS)
+    @AppStorage("hasSeenTouchGestures") private var hasSeenTouchGestures = false
+    @State private var showingGestures = false
     #endif
     let session: RemoteSession
     @State private var started = false
@@ -66,6 +72,17 @@ public struct SessionView: View {
                     Text("The remote computer will \(session.screen.disconnectAction == .lockScreen ? "lock its screen" : "log out").")
                 }
             }
+            #if os(macOS)
+            .fileImporter(isPresented: $choosingUploads, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result, !urls.isEmpty { Task { await session.upload(files: urls) } }
+            }
+            #else
+            .sheet(isPresented: $showingGestures) { TouchGesturesView() }
+            .onChange(of: session.isConnected) { _, connected in
+                // Teach the gestures once, the first time a touch user reaches a remote screen.
+                if connected && !hasSeenTouchGestures { hasSeenTouchGestures = true; showingGestures = true }
+            }
+            #endif
             #if os(iOS)
             .persistentSystemOverlays(session.isConnected ? .hidden : .automatic)
             .defersSystemGestures(on: session.isConnected ? .all : [])
@@ -85,16 +102,15 @@ public struct SessionView: View {
         switch session.state {
         case .idle, .connecting:
             VStack(spacing: Space.l) {
-                BrandMark(size: 56).foregroundStyle(Color.horizon)
-                    .modifier(Rising())
+                RisingMark(size: 56)
                 if case .connecting(let m) = session.state {
-                    Text(m).font(.callout).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
+                    Text(m).font(Typo.stageBody).foregroundStyle(Color.onStageSecondary).multilineTextAlignment(.center)
                 }
                 // The rising mark is the progress cue; with Reduce Motion it's still, so show
                 // a conventional indicator instead.
-                if reduceMotion { ProgressView().tint(.white) }
+                if reduceMotion { ProgressView().tint(Color.onStage) }
                 Button("Cancel") { session.cancel(); dismiss() }
-                    .buttonStyle(.bordered).tint(.white)
+                    .buttonStyle(.bordered).tint(Color.onStage)
                     .keyboardShortcut(.cancelAction)
             }
             .padding(Space.xl)
@@ -126,22 +142,23 @@ public struct SessionView: View {
             // Stays on the stage (no jump to a white window) with the brand mark set.
             ScrollIfNeeded {
                 VStack(spacing: Space.l) {
-                    BrandMark(size: 56).foregroundStyle(.white.opacity(0.45))
-                        .overlay(alignment: .bottomTrailing) {
-                            if message != nil {
-                                Image(systemName: "exclamationmark.circle.fill").font(.title3)
-                                    .foregroundStyle(Color.warningText, Color.stage)
-                                    .offset(x: 6, y: 4).accessibilityHidden(true)
-                            }
-                        }
-                    Text(message == nil ? "Disconnected" : "Couldn't Stay Connected").font(.title2.bold())
+                    // The screen has set below the horizon; an error badge sits on its corner.
+                    SetMark(size: 56, showsError: message != nil)
+                    Text(disconnectedTitle(message)).font(Typo.stageTitle).foregroundStyle(Color.onStage)
                     Text(message ?? "You disconnected from \(session.title).")
-                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
+                        .font(Typo.stageBody).foregroundStyle(Color.onStageSecondary).multilineTextAlignment(.center)
+                        .frame(maxWidth: Size.promptMax)
                     HStack(spacing: Space.m) {
                         Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
                         if case .saved(let s) = session.target {
-                            Button("Edit Computer…") { model.edit(model.library.screen(id: s.id) ?? s); dismiss() }
+                            Button("Edit Computer…") {
+                                #if os(macOS)
+                                // Bring the library forward first: the editor opens there.
+                                openWindow(id: "library")
+                                #endif
+                                model.edit(model.library.screen(id: s.id) ?? s)
+                                dismiss()
+                            }
                         }
                         Button("Reconnect") { Task { await session.connect() } }
                             .buttonStyle(.borderedProminent).tint(Color.horizon).foregroundStyle(Color.stage)
@@ -175,10 +192,16 @@ public struct SessionView: View {
                 }
             }
             .background(Color.stage)
-            // The remote screen rises into view: the moment the brand is named after.
+            // The remote screen rises into view: felt, not watched (a short lift, no overshoot).
             .transition(reduceMotion ? .opacity
-                        : .asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
+                        : .asymmetric(insertion: .modifier(active: RiseIn(progress: 0), identity: RiseIn(progress: 1)),
+                                      removal: .opacity))
         }
+    }
+
+    private func disconnectedTitle(_ message: String?) -> String {
+        guard message != nil else { return "Disconnected" }
+        return session.hasConnected ? "Connection Lost" : "Couldn't Connect"
     }
 
     /// Changes only when the kind of screen changes, so the rise animates once per transition.
@@ -219,12 +242,18 @@ public struct SessionView: View {
                         .frame(maxWidth: 360)
                         .presentationCompactAdaptation(.popover)
                     }
-                    Button { dismissedUnencryptedHUD = true } label: {
-                        Image(systemName: "xmark").frame(minWidth: HUDCapsule<EmptyView>.dismissTarget, minHeight: HUDCapsule<EmptyView>.dismissTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).accessibilityLabel("Hide for this session")
-                    .padding(.vertical, -Space.m)
+                    HUDDismissButton(label: "Hide for this session") { dismissedUnencryptedHUD = true }
+                }
+                .onAppear {
+                    AccessibilityNotification.Announcement("This session is not encrypted.").post()
+                }
+            }
+            if clipboard?.hasPendingRemote == true && session.sharedClipboard {
+                HUDCapsule {
+                    Label("Remote clipboard ready", systemImage: "doc.on.clipboard")
+                    Button("Copy") { clipboard?.receiveNow() }
+                        .buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                    HUDDismissButton { clipboard?.discardPending() }
                 }
             }
             #if os(macOS)
@@ -238,13 +267,8 @@ public struct SessionView: View {
             if let status = session.transferStatus {
                 HUDCapsule {
                     Image(systemName: "arrow.up.doc")
-                    Text(status).lineLimit(2)
-                    Button { session.clearTransferStatus() } label: {
-                        Image(systemName: "xmark").frame(minWidth: HUDCapsule<EmptyView>.dismissTarget, minHeight: HUDCapsule<EmptyView>.dismissTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).accessibilityLabel("Dismiss")
-                    .padding(.vertical, -Space.m)
+                    Text(status).lineLimit(3)
+                    HUDDismissButton { session.clearTransferStatus() }
                 }
             }
         }
@@ -253,6 +277,7 @@ public struct SessionView: View {
         .motion(Motion.overlay, value: captureKeyboard)
         .motion(Motion.overlay, value: dismissedUnencryptedHUD)
         .motion(Motion.overlay, value: session.transferStatus)
+        .motion(Motion.overlay, value: clipboard?.hasPendingRemote)
     }
 
     private func requestDisconnect() {
@@ -287,9 +312,13 @@ public struct SessionView: View {
                 .help("Choose which remote display to show")
             }
             Menu {
-                Toggle("Share Clipboard", isOn: Binding(get: { session.sharedClipboard }, set: { session.sharedClipboard = $0 }))
-                Button("Send My Clipboard") { clipboard?.sendNow() }
-                Button("Copy Remote Clipboard") { clipboard?.receiveNow() }.disabled(clipboard?.lastRemote == nil)
+                Toggle("Share Clipboard", isOn: Binding(get: { session.sharedClipboard }, set: { on in
+                    session.sharedClipboard = on
+                    if !on { clipboard?.discardPending() }
+                }))
+                Button("Send My Clipboard") { clipboard?.sendNow() }.disabled(!session.sharedClipboard)
+                Button("Get Remote Clipboard") { clipboard?.receiveNow() }
+                    .disabled(!session.sharedClipboard || clipboard?.lastRemote == nil)
             } label: { Label("Clipboard", systemImage: "doc.on.clipboard") }
             .help("Clipboard sharing")
             Menu {
@@ -317,6 +346,14 @@ public struct SessionView: View {
                 Button("Refresh Screen") { session.refresh() }
             } label: { Label("Quality", systemImage: "gauge.with.dots.needle.67percent") }
             .help("Image quality and statistics")
+            #if os(macOS)
+            Button { choosingUploads = true } label: { Label("Upload Files…", systemImage: "arrow.up.doc") }
+                .help("Copy files to the remote computer over SSH (or drop them on the screen)")
+                .disabled(session.viewOnly)
+            #else
+            Button { showingGestures = true } label: { Label("Touch Gestures", systemImage: "hand.tap") }
+                .help("How to click, scroll and use the keyboard")
+            #endif
             #if os(iOS) || os(visionOS)
             Picker("Cursor", selection: Binding(get: { session.cursorMode }, set: { session.cursorMode = $0 })) {
                 Label("Touch", systemImage: "hand.point.up.left").tag(CursorMode.touch)
@@ -326,7 +363,7 @@ public struct SessionView: View {
         }
         ToolbarItem(placement: .primaryAction) {
             Toggle(isOn: Binding(get: { session.viewOnly }, set: { session.viewOnly = $0 })) {
-                Label(session.viewOnly ? "Observing" : "Observe", systemImage: session.viewOnly ? "eye.fill" : "eye")
+                Label("Observe", systemImage: session.viewOnly ? "eye.fill" : "eye")
             }
             .help("Observe mode: watch without sending input (⇧⌘O)")
         }

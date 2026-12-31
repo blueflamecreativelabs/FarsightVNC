@@ -32,6 +32,14 @@ public struct SettingsView: View {
                     Text("iCloud").tag(LibraryStorage.iCloud.rawValue)
                     Text("On This Device").tag(LibraryStorage.local.rawValue)
                 }
+                if storage != model.requestedStorage.rawValue {
+                    Callout(.info, icon: "arrow.clockwise",
+                            "Farsight switches storage the next time it opens. Your computers aren't moved automatically: export them from the current library first if you want them in the new one.") {
+                        #if os(macOS)
+                        Button("Quit Farsight") { NSApplication.shared.terminate(nil) }
+                        #endif
+                    }
+                }
             } header: { Text("Library") } footer: {
                 Text(model.storageNotice ?? Self.storageFooter)
             }
@@ -124,9 +132,9 @@ public struct SettingsView: View {
 
     private static var storageFooter: String {
         #if os(macOS)
-        "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected); SSH keys never leave this Mac. Takes effect after relaunch."
+        "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected); SSH keys never leave this Mac."
         #else
-        "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected). Takes effect after relaunch."
+        "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected)."
         #endif
     }
 

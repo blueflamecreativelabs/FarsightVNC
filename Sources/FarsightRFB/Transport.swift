@@ -60,8 +60,10 @@ public final class NetworkTransport: RFBTransport, @unchecked Sendable {
         }
     }
 
-    /// Opens the connection, failing after `timeout` seconds.
-    public func open(timeout: TimeInterval = 15) async throws {
+    /// Opens the connection, failing after `timeout` seconds. While there is no usable network
+    /// path (Wi-Fi roaming, waking from sleep, a VPN coming up) it waits up to `waitingGrace`
+    /// seconds for one instead of failing at once; a refused connection still fails immediately.
+    public func open(timeout: TimeInterval = 15, waitingGrace: TimeInterval = 6) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = OnceFlag()
             connection.stateUpdateHandler = { [weak self] state in
@@ -71,9 +73,18 @@ public final class NetworkTransport: RFBTransport, @unchecked Sendable {
                 case .failed(let error):
                     if once.take() { cont.resume(throwing: RFBError.connectionFailed(Self.describe(error))) }
                 case .waiting(let error):
-                    if once.take() {
-                        self?.connection.cancel()
-                        cont.resume(throwing: RFBError.connectionFailed(Self.describe(error)))
+                    if case .posix(.ECONNREFUSED) = error {
+                        if once.take() {
+                            self?.connection.cancel()
+                            cont.resume(throwing: RFBError.connectionFailed(Self.describe(error)))
+                        }
+                    } else {
+                        self?.queue.asyncAfter(deadline: .now() + waitingGrace) { [weak self] in
+                            if once.take() {
+                                self?.connection.cancel()
+                                cont.resume(throwing: RFBError.connectionFailed(Self.describe(error)))
+                            }
+                        }
                     }
                 case .cancelled:
                     if once.take() { cont.resume(throwing: RFBError.closed) }

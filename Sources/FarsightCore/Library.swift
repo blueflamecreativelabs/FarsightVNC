@@ -54,6 +54,19 @@ public struct LibrarySnapshot: Codable, Sendable, Equatable {
         tombstones = ((try? c.decodeIfPresent([UUID: Date].self, forKey: .tombstones)) ?? nil) ?? [:]
         recentsClearedAt = (try? c.decodeIfPresent(Date.self, forKey: .recentsClearedAt)) ?? nil
         recentsClearedChangedAt = (try? c.decodeIfPresent(Date.self, forKey: .recentsClearedChangedAt)) ?? nil
+        clampFutureDates()
+    }
+
+    /// Edit and deletion times decide merges, so a far-future stamp (a skewed clock, or a
+    /// tampered file) would make that copy win forever and undo every later fix or delete.
+    /// Anything more than a few minutes ahead is treated as "now".
+    mutating func clampFutureDates(now: Date = Date()) {
+        let limit = now.addingTimeInterval(300)
+        for i in screens.indices where screens[i].modifiedAt > limit { screens[i].modifiedAt = limit }
+        for i in groups.indices where groups[i].modifiedAt > limit { groups[i].modifiedAt = limit }
+        for (id, d) in tombstones where d > limit { tombstones[id] = limit }
+        if let d = recentsClearedChangedAt, d > limit { recentsClearedChangedAt = limit }
+        if let d = recentsClearedAt, d > limit { recentsClearedAt = limit }
     }
 
     /// Combines two copies of the library, keeping the newer edit of each computer and honouring
@@ -64,8 +77,11 @@ public struct LibrarySnapshot: Codable, Sendable, Equatable {
             .filter { now.timeIntervalSince($0.value) < 90 * 86_400 }
         var byID: [UUID: SavedScreen] = [:]
         for s in a.screens + b.screens {
-            if let existing = byID[s.id], existing.modifiedAt >= s.modifiedAt { continue }
-            byID[s.id] = s
+            guard let existing = byID[s.id] else { byID[s.id] = s; continue }
+            // Newest edit wins; "last connected" is usage, not an edit, so keep the latest of either.
+            var winner = existing.modifiedAt >= s.modifiedAt ? existing : s
+            winner.lastConnectedAt = [existing.lastConnectedAt, s.lastConnectedAt].compactMap { $0 }.max()
+            byID[s.id] = winner
         }
         let order = (a.screens + b.screens).map(\.id)
         var seen = Set<UUID>()
@@ -149,6 +165,11 @@ public final class Library {
                 Task { @MainActor in self?.reloadFromDisk() }
             }
         }
+    }
+
+    deinit {
+        watcher?.invalidate()
+        downloadTask?.cancel()
     }
 
     /// The location for a storage mode, and the mode actually in effect: iCloud falls back to
@@ -336,6 +357,13 @@ public final class Library {
     /// Promotes a recent connection to a saved computer.
     @discardableResult
     public func save(recent: RecentConnection, name: String? = nil) -> SavedScreen {
+        let s = screen(from: recent, name: name)
+        upsert(s)
+        return s
+    }
+
+    /// A computer built from a recent connection, not yet saved.
+    public func screen(from recent: RecentConnection, name: String? = nil) -> SavedScreen {
         var s = SavedScreen(name: name ?? recent.host, host: recent.host, port: recent.port)
         if recent.viaSSH {
             // Keep the tunnel: saving an SSH recent must not turn it into a clear-text computer.
@@ -349,7 +377,6 @@ public final class Library {
             s.username = recent.username ?? ""
             s.authMethod = recent.username == nil ? .vncPassword : .macUser
         }
-        upsert(s)
         return s
     }
 
@@ -367,9 +394,10 @@ public final class Library {
         recentsClearedAt = snap.recentsClearedAt; recentsClearedChangedAt = snap.recentsClearedChangedAt
     }
 
+    /// Replaces the whole library, overwriting the file instead of merging with it.
     public func replace(with snapshot: LibrarySnapshot) {
         apply(snapshot)
-        save()
+        save(overwrite: true)
     }
 
     public func exportJSON() throws -> Data {
@@ -467,23 +495,38 @@ public final class Library {
             }
         case .unreadable:
             // Preserve the file so nothing is lost, then stay read-only until the user decides.
-            let backup = fileURL.deletingLastPathComponent()
-                .appendingPathComponent("Library.unreadable-\(Int(Date().timeIntervalSince1970)).json")
-            let copied = (try? FileManager.default.copyItem(at: fileURL, to: backup)) != nil
-            issue = .unreadable(backup: copied ? backup : nil)
+            let backup = Self.backUp(fileURL, kind: "unreadable")
+            issue = .unreadable(backup: backup)
         }
+    }
+
+    /// Copies the library file aside as `Library.<kind>-<time>-<id>.json` and returns the copy.
+    /// A backup with identical contents is reused, and only the newest few of each kind are
+    /// kept (they sync to every device through iCloud).
+    nonisolated static func backUp(_ url: URL, kind: String, keep: Int = 5) -> URL? {
+        let fm = FileManager.default
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let dir = url.deletingLastPathComponent()
+        let prefix = "Library.\(kind)-"
+        let existing = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix(prefix) }
+        if let same = existing.first(where: { (try? Data(contentsOf: $0)) == data }) { return same }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let backup = dir.appendingPathComponent("\(prefix)\(stamp)-\(UUID().uuidString.prefix(6)).json")
+        guard (try? data.write(to: backup, options: [.withoutOverwriting])) != nil else { return nil }
+        let date: (URL) -> Date = { (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
+        for old in existing.sorted(by: { date($0) > date($1) }).dropFirst(max(0, keep - 1)) { try? fm.removeItem(at: old) }
+        return backup
     }
 
     /// Copies a file with unreadable entries aside, so the next save can't silently lose them.
     private func preserveOriginal(of url: URL, dropped: Int) {
-        let backup = url.deletingLastPathComponent()
-            .appendingPathComponent("Library.partial-\(Int(Date().timeIntervalSince1970)).json")
-        let copied = (try? FileManager.default.copyItem(at: url, to: backup)) != nil
+        let backup = Self.backUp(url, kind: "partial")
         let what = dropped == 1 ? "1 entry" : "\(dropped) entries"
-        recoveryNotice = copied
-            ? "\(what) in your library couldn't be read (perhaps saved by a newer Farsight). The original file was kept as \(backup.lastPathComponent)."
-            : "\(what) in your library couldn't be read, and a backup couldn't be made. Changes won't be saved until you restart Farsight."
-        if !copied { issue = .unreadable(backup: nil) }
+        recoveryNotice = backup.map {
+            "\(what) in your library couldn't be read (perhaps saved by a newer Farsight). The original file was kept as \($0.lastPathComponent)."
+        } ?? "\(what) in your library couldn't be read, and a backup couldn't be made. Changes won't be saved until you restart Farsight."
+        if backup == nil { issue = .unreadable(backup: nil) }
     }
 
     public func dismissRecoveryNotice() { recoveryNotice = nil }
@@ -491,11 +534,24 @@ public final class Library {
     /// Picks up edits made by another device or process.
     public func reloadFromDisk() {
         guard let fileURL else { return }
-        if case .snapshot(let disk) = Self.read(fileURL), disk.version <= LibrarySnapshot.currentVersion {
-            if disk.droppedEntries > 0 && recoveryNotice == nil { preserveOriginal(of: fileURL, dropped: disk.droppedEntries) }
+        switch Self.read(fileURL) {
+        case .snapshot(let disk) where disk.version > LibrarySnapshot.currentVersion:
+            // A newer Farsight on another device upgraded the file: stop writing to it.
+            issue = .newerVersion(disk.version)
+        case .snapshot(let disk):
+            if disk.droppedEntries > 0 { preserveOriginal(of: fileURL, dropped: disk.droppedEntries) }
             let merged = LibrarySnapshot.merge(snapshot, disk)
             if merged != snapshot { apply(merged) }
-            if issue == .downloading { issue = nil }
+            // A good file arrived (download finished, a conflict resolved): editable again.
+            switch issue {
+            case .downloading, .unreadable, .newerVersion: issue = nil
+            case nil: break
+            }
+        case .unreadable:
+            if case .unreadable = issue { return }
+            issue = .unreadable(backup: Self.backUp(fileURL, kind: "unreadable"))
+        case .missing, .placeholder:
+            break
         }
     }
 
@@ -505,30 +561,38 @@ public final class Library {
         guard case .unreadable = issue else { return }
         issue = nil
         apply(LibrarySnapshot())
-        save()
+        save(overwrite: true)
     }
 
-    private func save() {
+    private enum SaveBlock { case newer(Int), unreadable(URL?), backupFailed }
+
+    private func save(overwrite: Bool = false) {
         guard let fileURL, !isReadOnly else { return }
         try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let local = snapshot
         var coordError: NSError?
         var writeError: Error?
         var mergedResult: LibrarySnapshot?
-        var unreadableOnDisk = 0
+        var blocked: SaveBlock?
+        var partialBackup: URL?
         // Read-merge-write under coordination so two devices (or windows) never clobber each other.
         NSFileCoordinator(filePresenter: watcher).coordinate(writingItemAt: fileURL, options: .forMerging, error: &coordError) { u in
             var merged = local
-            if case .snapshot(let disk) = Self.readUncoordinated(u), disk.version <= LibrarySnapshot.currentVersion {
-                if disk.droppedEntries > 0 && recoveryNotice == nil {
-                    // Another device wrote entries this build can't read: keep a copy before
-                    // the merged write drops them.
-                    unreadableOnDisk = disk.droppedEntries
-                    let backup = u.deletingLastPathComponent()
-                        .appendingPathComponent("Library.partial-\(Int(Date().timeIntervalSince1970)).json")
-                    if (try? FileManager.default.copyItem(at: u, to: backup)) == nil { writeError = CocoaError(.fileWriteUnknown); return }
+            switch overwrite ? .missing : Self.readUncoordinated(u) {
+            case .snapshot(let disk) where disk.version > LibrarySnapshot.currentVersion:
+                blocked = .newer(disk.version); return       // never downgrade a newer file
+            case .snapshot(let disk):
+                if disk.droppedEntries > 0 {
+                    // Entries this build can't read: keep a copy before the merged write drops them.
+                    guard let b = Self.backUp(u, kind: "partial") else { blocked = .backupFailed; return }
+                    partialBackup = b
                 }
                 merged = LibrarySnapshot.merge(local, disk)
+            case .unreadable:
+                // Mid-sync or damaged: don't write over it; keep a copy and go read-only.
+                blocked = .unreadable(Self.backUp(u, kind: "unreadable")); return
+            case .missing, .placeholder:
+                break
             }
             do {
                 let enc = JSONEncoder()
@@ -537,18 +601,25 @@ public final class Library {
             } catch { writeError = error }
             mergedResult = merged
         }
+        switch blocked {
+        case .newer(let v): issue = .newerVersion(v)
+        case .unreadable(let b): issue = .unreadable(backup: b)
+        case .backupFailed: writeError = CocoaError(.fileWriteUnknown)
+        case nil: break
+        }
         // Apply synchronously so a later mutation in the same turn isn't overwritten by a
         // stale asynchronous apply.
         if let mergedResult, mergedResult != local { apply(mergedResult) }
-        if unreadableOnDisk > 0 {
-            recoveryNotice = "\(unreadableOnDisk == 1 ? "1 entry" : "\(unreadableOnDisk) entries") from another device couldn't be read here. The original file was kept next to your library."
+        if let partialBackup {
+            recoveryNotice = "Some entries from another device couldn't be read here. The original file was kept as \(partialBackup.lastPathComponent)."
         }
         saveError = (coordError ?? writeError).map { "Couldn't save your library: \($0.localizedDescription)" }
     }
 
     private nonisolated static func readUncoordinated(_ url: URL) -> ReadResult {
-        guard let data = try? Data(contentsOf: url) else { return .missing }
-        guard let snap = try? JSONDecoder().decode(LibrarySnapshot.self, from: data) else { return .unreadable }
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        guard let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(LibrarySnapshot.self, from: data) else { return .unreadable }
         return .snapshot(snap)
     }
 }
@@ -567,7 +638,8 @@ final class LibraryFileWatcher: NSObject, NSFilePresenter, @unchecked Sendable {
         NSFileCoordinator.addFilePresenter(self)
     }
 
-    deinit { NSFileCoordinator.removeFilePresenter(self) }
+    /// NSFileCoordinator retains registered presenters, so deinit alone never runs.
+    func invalidate() { NSFileCoordinator.removeFilePresenter(self) }
 
     func presentedItemDidChange() { onChange() }
 }

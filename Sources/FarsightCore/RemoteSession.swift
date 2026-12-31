@@ -95,7 +95,7 @@ public final class RemoteSession: Identifiable {
     /// 0 = all displays, n = display n (from ExtendedDesktopSize screens, left-to-right).
     public var selectedDisplay: Int = 0
     public var viewOnly: Bool { didSet { applyConfiguration() } }
-    public var sharedClipboard: Bool
+    public var sharedClipboard: Bool { didSet { if sharedClipboard != oldValue { applyConfiguration() } } }
     public var colorQuality: ColorQuality { didSet { screen.colorQuality = colorQuality; applyConfiguration() } }
     public var cursorMode: CursorMode
 
@@ -103,7 +103,10 @@ public final class RemoteSession: Identifiable {
     public var onRemoteClipboard: ((String) -> Void)?
     public var onBell: (() -> Void)?
 
-    public static let maxReconnectAttempts = 3
+    /// Delays before each reconnect attempt: about a minute in all, long enough to ride out a
+    /// Wi-Fi switch or a Mac waking up.
+    public static let reconnectDelays: [Double] = [1, 2, 4, 8, 15, 30]
+    public static var maxReconnectAttempts: Int { reconnectDelays.count }
 
     private let credentialStore: CredentialStore?
     private var initialCredentials: RFBCredentials?
@@ -111,7 +114,11 @@ public final class RemoteSession: Identifiable {
     private var client: RFBClient?
     private var tunnel: SSHTunnel?
     /// The tunnel being started right now, so Cancel can stop it mid-handshake.
+    /// Whether this session has ever reached `.connected` (distinguishes "couldn't connect"
+    /// from "connection lost").
+    public private(set) var hasConnected = false
     private var startingTunnel: SSHTunnel?
+    private var startingClient: RFBClient?
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var inputTask: Task<Void, Never>?
@@ -194,13 +201,13 @@ public final class RemoteSession: Identifiable {
         reconnectTask = nil
         var screen = self.screen
         if let username { screen.username = username }
-        let stored = credentialStore?.password(for: screen.id)
+        let stored = credentialStore?.password(for: screen.id, binding: screen.passwordBinding)
         let creds = RFBCredentials(username: (username ?? initialCredentials?.username ?? screen.username).nilIfEmpty,
                                    password: password ?? initialCredentials?.password ?? stored)
         // Link credentials are kept until a connection succeeds, so a detour through host-key
         // approval or the SSH password prompt doesn't lose them.
         if remember, let password, target.isSaved {
-            do { try credentialStore?.setPassword(password, for: screen.id) }
+            do { try credentialStore?.setPassword(password, for: screen.id, binding: screen.passwordBinding) }
             catch { transferStatus = error.localizedDescription }
         }
         self.screen = screen
@@ -210,6 +217,7 @@ public final class RemoteSession: Identifiable {
     /// Stops a connection attempt in progress.
     public func cancel() {
         generation += 1
+        sshPassword = nil
         reconnectTask?.cancel()
         let old = detach()
         Task { await Self.shutDown(old) }
@@ -229,7 +237,7 @@ public final class RemoteSession: Identifiable {
     public func provideSSHPassword(_ password: String, remember: Bool) async {
         sshPassword = password
         if remember, target.isSaved {
-            do { try credentialStore?.setSSHPassword(password, for: screen.id) }
+            do { try credentialStore?.setSSHPassword(password, for: screen.id, binding: screen.sshPasswordBinding) }
             catch { transferStatus = error.localizedDescription }
         }
         await connect()
@@ -242,7 +250,7 @@ public final class RemoteSession: Identifiable {
     private var sshPassword: String?
 
     /// Returns true when connected.
-    private func establish(credentials creds: RFBCredentials, status: String) async -> Bool {
+    private func establish(credentials creds: RFBCredentials, status: String, quiet: Bool = false) async -> Bool {
         generation += 1
         let gen = generation
         userDisconnected = false
@@ -251,15 +259,27 @@ public final class RemoteSession: Identifiable {
         state = .connecting(status)
         let screen = self.screen
         var newTunnel: SSHTunnel?
+        var newClient: RFBClient?
+        // Until it finishes, the attempt's tunnel and client stay reachable from detach(), so
+        // Cancel or quitting mid-handshake stops ssh instead of orphaning it.
+        defer {
+            if let t = newTunnel, startingTunnel === t { startingTunnel = nil }
+            if let c = newClient, startingClient === c { startingClient = nil }
+        }
+        /// A transient failure: during quiet reconnects keep showing progress.
+        func fail(_ message: String) { state = quiet ? .connecting(status) : .disconnected(message) }
 
         do {
             let (transport, tunnel) = try await makeTransport(for: screen, generation: gen)
             newTunnel = tunnel
             guard gen == generation else { tunnel?.stop(); await transport.close(); return false }
             effectiveHost = screen.ssh.enabled ? screen.ssh.host.ifEmpty(screen.host) : screen.host
-            let config = QualityPolicy.configuration(for: screen, host: effectiveHost, viewOnly: viewOnly,
+            var config = QualityPolicy.configuration(for: screen, host: effectiveHost, viewOnly: viewOnly,
                                                      pinSecurity: target.isSaved)
+            config.receiveClipboard = sharedClipboard
             let client = RFBClient(transport: transport, configuration: config, credentials: creds)
+            newClient = client
+            startingClient = client
             state = .connecting(screen.ssh.enabled ? "Signing in through the secure tunnel…" : "Signing in…")
             let info = try await client.start()
             guard gen == generation else { await client.disconnect(); tunnel?.stop(); return false }
@@ -269,6 +289,7 @@ public final class RemoteSession: Identifiable {
             self.info = info
             lastCredentials = creds
             initialCredentials = nil
+            hasConnected = true
             framebufferBounds = RFBRect(x: 0, y: 0, width: info.width, height: info.height)
             inferPlatform(from: info)
             startPipelines(client: client, generation: gen)
@@ -284,7 +305,7 @@ public final class RemoteSession: Identifiable {
                 state = .needsCredentials(needsUsername: screen.authMethod == .macUser || creds.username != nil,
                                           message: Self.signInFailureMessage(serverReason: reason, name: target.displayName))
             default:
-                state = .disconnected(ConnectionErrorCopy.describe(error, name: target.displayName))
+                fail(ConnectionErrorCopy.describe(error, name: target.displayName))
             }
             return false
         } catch let error as SSHTunnelError {
@@ -300,20 +321,23 @@ public final class RemoteSession: Identifiable {
                 self.screen.ssh.usePassword = true
                 state = .needsSSHPassword(message: nil)
             case .exited(let m) where m.contains("Permission denied") && screen.ssh.usePassword:
-                let hadPassword = sshPassword != nil || credentialStore?.sshPassword(for: screen.id) != nil
+                let hadPassword = sshPassword != nil || credentialStore?.sshPassword(for: screen.id, binding: screen.sshPasswordBinding) != nil
                 sshPassword = nil
                 state = .needsSSHPassword(message: hadPassword && !m.contains("password required")
                                           ? "The SSH password was not accepted." : nil)
-            default: state = .disconnected(error.localizedDescription)
+            default: fail(ConnectionErrorCopy.describe(error, name: target.displayName))
             }
             return false
         } catch is CancellationError {
             newTunnel?.stop()
+            // The task was cancelled without cancel()/disconnect() (e.g. the view went away):
+            // don't leave the session on "Connecting…".
+            if gen == generation { state = .disconnected(nil) }
             return false
         } catch {
             newTunnel?.stop()
             guard gen == generation else { return false }
-            state = .disconnected(ConnectionErrorCopy.describe(error, name: target.displayName))
+            fail(ConnectionErrorCopy.describe(error, name: target.displayName))
             return false
         }
     }
@@ -383,20 +407,25 @@ public final class RemoteSession: Identifiable {
             if let name = screen.ssh.keyName, target.isSaved { opts.privateKey = credentialStore?.sshKey(named: name) }
             opts.restrictIdentities = !target.isSaved
             if screen.ssh.usePassword {
-                guard let pw = sshPassword ?? credentialStore?.sshPassword(for: screen.id) else {
+                guard let pw = sshPassword ?? credentialStore?.sshPassword(for: screen.id, binding: screen.sshPasswordBinding) else {
                     throw SSHTunnelError.exited("Permission denied (password required)")
                 }
                 opts.password = pw
             }
             state = .connecting("Opening a secure tunnel to \(opts.sshHost)…")
             let tunnel = SSHTunnel(options: opts)
-            startingTunnel = tunnel
-            defer { if startingTunnel === tunnel { startingTunnel = nil } }
-            let socket = try await tunnel.start()
-            guard gen == generation else { tunnel.stop(); throw CancellationError() }
-            let t = NetworkTransport(unixSocketPath: socket)
-            do { try await t.open() } catch { tunnel.stop(); throw error }
-            return (t, tunnel)
+            startingTunnel = tunnel   // establish() clears it once the attempt finishes
+            do {
+                let socket = try await tunnel.start()
+                guard gen == generation else { throw CancellationError() }
+                let t = NetworkTransport(unixSocketPath: socket)
+                try await t.open()
+                return (t, tunnel)
+            } catch {
+                tunnel.stop()
+                if startingTunnel === tunnel { startingTunnel = nil }
+                throw error
+            }
         }
         if case .nearby(let computer) = target {
             let t = NetworkTransport(endpoint: computer.endpoint)
@@ -494,10 +523,13 @@ public final class RemoteSession: Identifiable {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             for attempt in 1...Self.maxReconnectAttempts {
-                try? await Task.sleep(for: .seconds(Double(1 << (attempt - 1))))
+                try? await Task.sleep(for: .seconds(Self.reconnectDelays[attempt - 1]))
                 guard let self, !Task.isCancelled else { return }
+                // Quiet: a failed attempt stays on "Reconnecting…" instead of flashing the
+                // disconnected screen between tries.
                 let ok = await self.establish(credentials: credentials,
-                                              status: "Connection lost. Reconnecting (attempt \(attempt) of \(Self.maxReconnectAttempts))…")
+                                              status: "Connection lost. Reconnecting (attempt \(attempt) of \(Self.maxReconnectAttempts))…",
+                                              quiet: true)
                 if ok || Task.isCancelled { return }
                 // States that need the user: stop retrying and leave the prompt up.
                 switch self.state {
@@ -589,8 +621,9 @@ public final class RemoteSession: Identifiable {
 
     private func applyConfiguration() {
         guard let client else { return }
-        let config = QualityPolicy.configuration(for: screen, host: effectiveHost, viewOnly: viewOnly,
+        var config = QualityPolicy.configuration(for: screen, host: effectiveHost, viewOnly: viewOnly,
                                                  pinSecurity: target.isSaved)
+        config.receiveClipboard = sharedClipboard
         Task { try? await client.update(configuration: config) }
     }
 
@@ -598,8 +631,12 @@ public final class RemoteSession: Identifiable {
 
     /// Uploads dropped files over SSH (requires the computer's SSH tunnel settings).
     public func upload(files: [URL]) async {
-        guard screen.ssh.enabled, target.isSaved else {
-            transferStatus = "File transfer needs an SSH connection. Turn it on in this computer's settings."
+        guard target.isSaved else {
+            transferStatus = "File upload works with saved computers that connect through SSH. Save this computer first."
+            return
+        }
+        guard screen.ssh.enabled else {
+            transferStatus = "File upload needs an SSH connection. Turn on “Connect through SSH” in this computer's settings."
             return
         }
         if screen.ssh.usePassword && screen.ssh.keyName == nil {
@@ -658,7 +695,8 @@ public final class RemoteSession: Identifiable {
         pointerMoves = nil
         inputTask?.cancel(); inputTask = nil
         startingTunnel?.stop(); startingTunnel = nil
-        let old = (client, tunnel)
+        let old = (client ?? startingClient, tunnel)
+        startingClient = nil
         client = nil
         tunnel = nil
         return old
