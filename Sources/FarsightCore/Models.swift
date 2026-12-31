@@ -19,12 +19,14 @@ public enum RemotePlatform: String, Codable, Sendable, CaseIterable, Identifiabl
         switch self {
         case .mac: return "desktopcomputer"
         case .windows: return "pc"
-        case .linux: return "terminal"
-        case .raspberryPi: return "cpu"
-        case .other: return "display"
+        case .linux: return "display"
+        case .raspberryPi: return "memorychip"
+        case .other: return "rectangle.connected.to.line.below"
         }
     }
     public var defaultCommandKey: CommandKeyMapping { self == .mac ? .meta : .superKey }
+    /// The authentication a new computer of this kind most likely uses.
+    public var defaultAuthMethod: AuthMethod { self == .mac ? .macUser : .vncPassword }
 }
 
 public enum AuthMethod: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -40,6 +42,17 @@ public enum AuthMethod: String, Codable, Sendable, CaseIterable, Identifiable {
         case .macUser: return "Mac User (account & password)"
         case .vncPassword: return "VNC Password"
         case .none: return "None"
+        }
+    }
+
+    /// The only RFB security types a saved computer with this method may negotiate. Pinning
+    /// stops a hostile server from downgrading a password-protected computer to no
+    /// authentication, or from harvesting a macOS password through weak VNC authentication.
+    public var allowedSecurityTypes: Set<SecurityType> {
+        switch self {
+        case .macUser: return [.appleRemoteDesktop]
+        case .vncPassword: return [.vncAuthentication]
+        case .none: return [.none]
         }
     }
 }
@@ -109,6 +122,8 @@ public struct SSHTunnelSettings: Codable, Sendable, Equatable, Hashable {
     public var host: String = ""
     public var port: UInt16 = 22
     public var username: String = ""
+    /// Authenticate with a password stored in the Keychain (instead of a key / ssh-agent).
+    public var usePassword: Bool = false
     /// Name of a key stored in the key manager, or nil for ssh-agent / default identity.
     public var keyName: String?
     /// Remote directory (relative to the SSH user's home) that dropped files are copied to.
@@ -122,6 +137,7 @@ public struct SSHTunnelSettings: Codable, Sendable, Equatable, Hashable {
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? d.host
         port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? d.port
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? d.username
+        usePassword = (try? c.decodeIfPresent(Bool.self, forKey: .usePassword)) ?? nil ?? d.usePassword
         keyName = try c.decodeIfPresent(String.self, forKey: .keyName)
         uploadDirectory = try c.decodeIfPresent(String.self, forKey: .uploadDirectory) ?? d.uploadDirectory
     }
@@ -133,6 +149,9 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
     public var name: String
     public var host: String
     public var port: UInt16 = 5900
+    /// Bonjour service name, for computers saved from Nearby: resolved at connect time, so the
+    /// connection follows the computer across address changes.
+    public var bonjourName: String?
     public var platform: RemotePlatform = .mac
     public var authMethod: AuthMethod = .macUser
     public var username: String = ""
@@ -161,6 +180,8 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
     public var wakeOnLANAddress: String = ""
 
     public var createdAt = Date()
+    /// Last edit, used to merge concurrent changes from other devices.
+    public var modifiedAt = Date()
     public var lastConnectedAt: Date?
 
     public init(name: String, host: String, port: UInt16 = 5900) {
@@ -169,39 +190,50 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
         self.port = port
     }
 
-    /// Tolerant decoding: fields added in later versions fall back to their defaults.
+    /// Tolerant decoding: missing fields, and values this version doesn't understand (e.g. an
+    /// enum case added by a newer version on another device), fall back to their defaults
+    /// instead of failing the whole library.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = SavedScreen(name: "", host: "")
-        func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) throws -> T { try c.decodeIfPresent(T.self, forKey: k) ?? fallback }
-        id = try v(.id, UUID())
-        name = try v(.name, d.name)
-        host = try v(.host, d.host)
-        port = try v(.port, d.port)
-        platform = try v(.platform, d.platform)
-        authMethod = try v(.authMethod, d.authMethod)
-        username = try v(.username, d.username)
-        groupID = try c.decodeIfPresent(UUID.self, forKey: .groupID)
-        tags = try v(.tags, d.tags)
-        isFavorite = try v(.isFavorite, d.isFavorite)
-        ssh = try v(.ssh, d.ssh)
-        viewOnly = try v(.viewOnly, d.viewOnly)
-        sharedClipboard = try v(.sharedClipboard, d.sharedClipboard)
-        cursorMode = try v(.cursorMode, d.cursorMode)
-        rememberDisplay = try v(.rememberDisplay, d.rememberDisplay)
-        lastDisplay = try v(.lastDisplay, d.lastDisplay)
-        commandKey = try c.decodeIfPresent(CommandKeyMapping.self, forKey: .commandKey)
-        resizeRemoteToFit = try v(.resizeRemoteToFit, d.resizeRemoteToFit)
-        qualityMode = try v(.qualityMode, d.qualityMode)
-        colorQuality = try v(.colorQuality, d.colorQuality)
-        disconnectAction = try v(.disconnectAction, d.disconnectAction)
-        wakeOnLANAddress = try v(.wakeOnLANAddress, d.wakeOnLANAddress)
-        createdAt = try v(.createdAt, d.createdAt)
-        lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+        func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T { ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? fallback }
+        id = v(.id, UUID())
+        // A computer needs a name and somewhere to connect; anything else falls back to defaults.
+        name = try c.decode(String.self, forKey: .name)
+        host = v(.host, d.host)
+        port = v(.port, d.port)
+        bonjourName = v(.bonjourName, nil as String?)
+        if host.isEmpty && bonjourName == nil {
+            throw DecodingError.dataCorruptedError(forKey: .host, in: c, debugDescription: "Computer has no address")
+        }
+        platform = v(.platform, d.platform)
+        authMethod = v(.authMethod, d.authMethod)
+        username = v(.username, d.username)
+        groupID = v(.groupID, nil as UUID?)
+        tags = v(.tags, d.tags)
+        isFavorite = v(.isFavorite, d.isFavorite)
+        ssh = v(.ssh, d.ssh)
+        viewOnly = v(.viewOnly, d.viewOnly)
+        sharedClipboard = v(.sharedClipboard, d.sharedClipboard)
+        cursorMode = v(.cursorMode, d.cursorMode)
+        rememberDisplay = v(.rememberDisplay, d.rememberDisplay)
+        lastDisplay = v(.lastDisplay, d.lastDisplay)
+        commandKey = v(.commandKey, nil as CommandKeyMapping?)
+        resizeRemoteToFit = v(.resizeRemoteToFit, d.resizeRemoteToFit)
+        qualityMode = v(.qualityMode, d.qualityMode)
+        colorQuality = v(.colorQuality, d.colorQuality)
+        disconnectAction = v(.disconnectAction, d.disconnectAction)
+        wakeOnLANAddress = v(.wakeOnLANAddress, d.wakeOnLANAddress)
+        createdAt = v(.createdAt, d.createdAt)
+        modifiedAt = v(.modifiedAt, createdAt)
+        lastConnectedAt = v(.lastConnectedAt, nil as Date?)
     }
 
     public var effectiveCommandKey: CommandKeyMapping { commandKey ?? platform.defaultCommandKey }
-    public var address: String { port == 5900 ? host : "\(host):\(port)" }
+    public var address: String {
+        if let bonjourName, host.isEmpty { return bonjourName }
+        return port == 5900 ? host : "\(host):\(port)"
+    }
 }
 
 public struct ScreenGroup: Codable, Sendable, Identifiable, Equatable, Hashable {
@@ -211,6 +243,13 @@ public struct ScreenGroup: Codable, Sendable, Identifiable, Equatable, Hashable 
     public init(name: String, symbolName: String = "folder") {
         self.name = name
         self.symbolName = symbolName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = ((try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil) ?? UUID()
+        name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil) ?? "Group"
+        symbolName = ((try? c.decodeIfPresent(String.self, forKey: .symbolName)) ?? nil) ?? "folder"
     }
 }
 
@@ -222,4 +261,19 @@ public struct RecentConnection: Codable, Sendable, Identifiable, Equatable, Hash
     public var username: String?
     public var connectedAt: Date
     public var viaSSH: Bool = false
+
+    public init(host: String, port: UInt16, username: String?, connectedAt: Date, viaSSH: Bool = false) {
+        self.host = host; self.port = port; self.username = username
+        self.connectedAt = connectedAt; self.viaSSH = viaSSH
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = ((try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil) ?? UUID()
+        host = try c.decode(String.self, forKey: .host)
+        port = ((try? c.decodeIfPresent(UInt16.self, forKey: .port)) ?? nil) ?? 5900
+        username = (try? c.decodeIfPresent(String.self, forKey: .username)) ?? nil
+        connectedAt = ((try? c.decodeIfPresent(Date.self, forKey: .connectedAt)) ?? nil) ?? Date()
+        viaSSH = ((try? c.decodeIfPresent(Bool.self, forKey: .viaSSH)) ?? nil) ?? false
+    }
 }

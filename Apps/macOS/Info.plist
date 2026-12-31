@@ -7,11 +7,13 @@
 	<key>CFBundleIdentifier</key><string>org.farsightvnc.mac</string>
 	<key>CFBundleExecutable</key><string>FarsightVNC</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.1.0</string>
-	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 	<key>NSHighResolutionCapable</key><true/>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundleIconName</key><string>AppIcon</string>
 	<key>NSLocalNetworkUsageDescription</key><string>Farsight finds and connects to computers with Screen Sharing or VNC on your local network.</string>
 	<key>NSBonjourServices</key>
 	<array><string>_rfb._tcp</string></array>
@@ -20,7 +22,7 @@
 		<dict>
 			<key>CFBundleURLName</key><string>org.farsightvnc.links</string>
 			<key>CFBundleURLSchemes</key>
-			<array><string>farsight</string><string>vnc</string><string>ssh</string></array>
+			<array><string>farsight</string><string>vnc</string></array>
 		</dict>
 	</array>
 </dict>

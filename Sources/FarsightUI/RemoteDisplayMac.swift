@@ -7,6 +7,8 @@ import FarsightRFB
 
 struct RemoteDisplay: NSViewRepresentable {
     let session: RemoteSession
+    @Binding var captureKeyboard: Bool
+    var onCloseRequest: () -> Void = {}
 
     func makeNSView(context: Context) -> RemoteDisplayNSView {
         let v = RemoteDisplayNSView()
@@ -16,8 +18,11 @@ struct RemoteDisplay: NSViewRepresentable {
 
     func updateNSView(_ v: RemoteDisplayNSView, context: Context) {
         v.session = session
+        v.captureAll = captureKeyboard
+        v.onCaptureChange = { captureKeyboard = $0 }
+        v.onCloseRequest = onCloseRequest
         v.render(image: session.image, visible: session.visibleRect, frameCount: session.frameCount)
-        v.updateCursor(session.cursorImage, cursor: session.cursor)
+        v.updateCursor(session.cursorImage, cursor: session.cursor, generation: session.cursorGeneration)
     }
 }
 
@@ -33,11 +38,20 @@ final class RemoteDisplayNSView: NSView {
     private var remoteCursor: NSCursor?
     private var resizeWork: DispatchWorkItem?
     private var lastRenderedFrame = -1
+    private var cursorGeneration = -1
+    /// Send every shortcut to the remote computer (explicit "keyboard capture").
+    var captureAll = false
+    var onCaptureChange: (Bool) -> Void = { _ in }
+    var onCloseRequest: () -> Void = {}
+    private var resignObserver: NSObjectProtocol?
+
+    /// Shortcuts that belong to Farsight unless the user captures the keyboard.
+    static let appShortcuts: Set<String> = ["q", "w", "`", "h", "m", ",", "n", "k"]
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.backgroundColor = NSColor(red: 0x0E / 255, green: 0x10 / 255, blue: 0x20 / 255, alpha: 1).cgColor
         layer?.contentsGravity = .resizeAspect
         layer?.magnificationFilter = .linear
         layer?.minificationFilter = .trilinear
@@ -52,7 +66,16 @@ final class RemoteDisplayNSView: NSView {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
         window?.acceptsMouseMovedEvents = true
+        // Removed (and nil-ed) whenever the view leaves its window, so no deinit cleanup needed.
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+        // ⌘Tab and clicking another window never deliver the key-ups: release everything.
+        resignObserver = window.map {
+            NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: $0, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.releaseEverything() }
+            }
+        }
     }
+
 
     func render(image: CGImage?, visible: RFBRect, frameCount: Int) {
         guard let image else { return }
@@ -69,8 +92,10 @@ final class RemoteDisplayNSView: NSView {
         CATransaction.commit()
     }
 
-    func updateCursor(_ image: CGImage?, cursor: RemoteCursor?) {
-        guard let image, let cursor else { return }
+    func updateCursor(_ image: CGImage?, cursor: RemoteCursor?, generation: Int) {
+        // Rebuild only when the shape changes, not on every frame.
+        guard generation != cursorGeneration, let image, let cursor else { return }
+        cursorGeneration = generation
         let scale = displayScale
         let size = NSSize(width: CGFloat(cursor.width) * scale, height: CGFloat(cursor.height) * scale)
         let ns = NSImage(cgImage: image, size: size)
@@ -222,14 +247,20 @@ final class RemoteDisplayNSView: NSView {
         session?.key(k, down: false)
     }
 
-    /// ⌘-combinations never reach keyDown; forward them to the remote, except a few window shortcuts.
+    /// ⌘-combinations never reach keyDown. Unless the keyboard is captured, Farsight keeps its
+    /// own window/app shortcuts (⌘W ⌘Q ⌘H ⌘M ⌘, ⌘N ⌘K ⌘` ⌃⌘F and the Session menu) and
+    /// forwards everything else. ⌘W asks before closing the session.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return false }
-        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let mods = e.modifierFlags.intersection([.command, .shift, .control, .option])
         let key = e.charactersIgnoringModifiers?.lowercased() ?? ""
-        if mods == .command && ["w", "q", "`"].contains(key) { return false }
-        if mods.contains(.control) && mods.contains(.shift) && Int(key) != nil { return false }
-        if mods == [.command, .shift] && ["o", "r"].contains(key) { return false }
+        if !captureAll {
+            if mods == .command && key == "w" { onCloseRequest(); return true }
+            if mods == .command && Self.appShortcuts.contains(key) { return false }
+            if mods == [.command, .control] && key == "f" { return false }
+            if mods == [.control, .shift] && Int(key) != nil { return false }
+            if mods == [.command, .shift] && ["o", "r"].contains(key) { return false }
+        }
         guard let k = keysym(for: e) else { return false }
         session?.key(k, down: true)
         session?.key(k, down: false)
@@ -250,16 +281,28 @@ final class RemoteDisplayNSView: NSView {
                 session?.key(sym, down: new.contains(flag))
             }
         }
+        // ⌃⌥⌘ pressed together (and nothing else) releases keyboard capture.
+        if captureAll && new.intersection([.command, .control, .option, .shift]) == [.command, .control, .option] {
+            releaseEverything()
+            onCaptureChange(false)
+            return
+        }
         modifierState = new
     }
 
-    /// Release held modifiers when focus leaves, so the remote never gets a stuck key.
-    override func resignFirstResponder() -> Bool {
+    /// Releases held modifiers, keys and buttons, so the remote never gets a stuck key.
+    private func releaseEverything() {
         let commandKey = session?.screen.effectiveCommandKey ?? .meta
-        for sym in [KeySym.shiftL, KeySym.controlL, KeySym.altL, commandKey.leftKeysym] { session?.key(sym, down: false) }
-        for (_, sym) in pressedKeys { session?.key(sym, down: false) }
+        var keys = [KeySym.shiftL, KeySym.controlL, KeySym.altL, commandKey.leftKeysym]
+        keys += pressedKeys.values
+        session?.releaseAll(keys: keys)
         pressedKeys.removeAll()
         modifierState = []
+        buttons = 0
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseEverything()
         return super.resignFirstResponder()
     }
 

@@ -12,6 +12,9 @@ import CoreGraphics
 /// Where a session connects.
 public enum ConnectionTarget: Sendable, Equatable {
     case saved(SavedScreen)
+    /// A computer described by a link or Quick Connect input, not saved by the user. It never
+    /// gets saved-computer privileges (pinned auth, stored SSH keys, file transfer).
+    case adHoc(SavedScreen)
     case address(host: String, port: UInt16)
     #if canImport(Network)
     case nearby(DiscoveredComputer)
@@ -19,7 +22,7 @@ public enum ConnectionTarget: Sendable, Equatable {
 
     public var displayName: String {
         switch self {
-        case .saved(let s): return s.name
+        case .saved(let s), .adHoc(let s): return s.name
         case .address(let h, let p): return p == 5900 ? h : "\(h):\(p)"
         #if canImport(Network)
         case .nearby(let c): return c.name
@@ -27,19 +30,27 @@ public enum ConnectionTarget: Sendable, Equatable {
         }
     }
 
-    /// Settings to use; ad-hoc targets get defaults.
+    /// Saved computers pin their authentication method; ad-hoc targets don't.
+    public var isSaved: Bool { if case .saved = self { return true } else { return false } }
+
+    /// Settings to use; ad-hoc targets get conservative defaults (no shared clipboard).
     public var screen: SavedScreen {
         switch self {
         case .saved(let s): return s
+        case .adHoc(let s): return s
         case .address(let h, let p):
             var s = SavedScreen(name: h, host: h, port: p)
             s.platform = .other
             s.authMethod = .vncPassword
+            s.sharedClipboard = false
             return s
         #if canImport(Network)
         case .nearby(let c):
-            var s = SavedScreen(name: c.name, host: "\(c.name).local")
+            var s = SavedScreen(name: c.name, host: "")
+            s.bonjourName = c.name
             s.platform = c.platform
+            s.authMethod = c.platform.defaultAuthMethod
+            s.sharedClipboard = false
             return s
         #endif
         }
@@ -53,6 +64,10 @@ public final class RemoteSession: Identifiable {
         case idle
         case connecting(String)
         case needsCredentials(needsUsername: Bool, message: String?)
+        /// The SSH tunnel needs a password for its user.
+        case needsSSHPassword(message: String?)
+        /// First connection to an SSH host: show the fingerprints and ask before trusting them.
+        case needsHostKeyApproval(HostKeyPrompt)
         case connected
         case disconnected(String?)
     }
@@ -62,12 +77,15 @@ public final class RemoteSession: Identifiable {
     public private(set) var screen: SavedScreen
     public private(set) var state: State = .idle
     public private(set) var info: RFBServerInfo?
-    public private(set) var framebuffer: Framebuffer?
+    /// Size of the remote desktop (the frame itself is not retained, to keep memory flat).
+    public private(set) var framebufferBounds = RFBRect(x: 0, y: 0, width: 0, height: 0)
     #if canImport(CoreGraphics)
     public private(set) var image: CGImage?
     public private(set) var cursorImage: CGImage?
     #endif
     public private(set) var cursor: RemoteCursor?
+    /// Increments whenever the cursor shape changes, so views rebuild it only then.
+    public private(set) var cursorGeneration = 0
     public private(set) var remoteScreens: [RemoteScreen] = []
     public private(set) var statistics = RFBStatistics()
     public private(set) var frameCount = 0
@@ -79,29 +97,59 @@ public final class RemoteSession: Identifiable {
     public var viewOnly: Bool { didSet { applyConfiguration() } }
     public var sharedClipboard: Bool
     public var colorQuality: ColorQuality { didSet { screen.colorQuality = colorQuality; applyConfiguration() } }
+    public var cursorMode: CursorMode
 
     /// Called with text the remote computer copied (only when shared clipboard is on).
     public var onRemoteClipboard: ((String) -> Void)?
     public var onBell: (() -> Void)?
 
+    public static let maxReconnectAttempts = 3
+
     private let credentialStore: CredentialStore?
+    private var initialCredentials: RFBCredentials?
+    private var lastCredentials: RFBCredentials?
     private var client: RFBClient?
     private var tunnel: SSHTunnel?
     private var eventTask: Task<Void, Never>?
-    private var pendingRemoteClipboard: String?
+    private var statsTask: Task<Void, Never>?
+    private var inputTask: Task<Void, Never>?
+    private var input: AsyncStream<Input>.Continuation?
+    private var reconnectTask: Task<Void, Never>?
     private var lastRemoteClipboard: String?
+    private var effectiveHost: String
+    /// Bumped by every connect/disconnect; stale async work compares and bails out.
+    private var generation = 0
+    private var userDisconnected = false
 
-    public init(target: ConnectionTarget, credentialStore: CredentialStore? = nil, observe: Bool = false) {
+    /// Input is funnelled through one queue drained by one task, so events reach the server in
+    /// exactly the order the user produced them.
+    private enum Input: Sendable {
+        case pointer(x: Int, y: Int, buttons: UInt8)
+        case scroll(RFBClient.ScrollDirection, x: Int, y: Int, steps: Int)
+        case key(UInt32, down: Bool)
+        case tap(UInt32, modifiers: [UInt32])
+        case type(String)
+        case clipboard(String)
+        case release([UInt32])
+    }
+
+    public init(target: ConnectionTarget, credentialStore: CredentialStore? = nil, observe: Bool = false,
+                credentials: RFBCredentials? = nil) {
         self.target = target
         self.screen = target.screen
         self.credentialStore = credentialStore
+        self.initialCredentials = credentials
         self.viewOnly = observe || target.screen.viewOnly
         self.sharedClipboard = target.screen.sharedClipboard
         self.colorQuality = target.screen.colorQuality
+        self.cursorMode = target.screen.cursorMode
+        self.effectiveHost = target.screen.host
         if target.screen.rememberDisplay { selectedDisplay = target.screen.lastDisplay }
     }
 
     public var title: String { info?.name.isEmpty == false ? info!.name : target.displayName }
+
+    public var isConnected: Bool { state == .connected }
 
     /// Displays ordered left-to-right, top-to-bottom.
     public var displays: [RemoteScreen] {
@@ -110,82 +158,196 @@ public final class RemoteSession: Identifiable {
 
     /// The part of the framebuffer currently shown.
     public var visibleRect: RFBRect {
-        guard let fb = framebuffer else { return RFBRect(x: 0, y: 0, width: 0, height: 0) }
         let list = displays
         if selectedDisplay > 0, selectedDisplay <= list.count {
-            return list[selectedDisplay - 1].frame.intersection(fb.bounds)
+            return list[selectedDisplay - 1].frame.intersection(framebufferBounds)
         }
-        return fb.bounds
+        return framebufferBounds
     }
 
     // MARK: Connect
 
-    /// Connects, optionally with credentials entered at a prompt (they're saved when `remember` is true).
+    /// Connects, optionally with credentials entered at a prompt (saved when `remember` is true).
     public func connect(username: String? = nil, password: String? = nil, remember: Bool = false) async {
-        await teardown()
-        state = .connecting("Connecting to \(target.displayName)…")
+        reconnectTask?.cancel()
+        reconnectTask = nil
         var screen = self.screen
         if let username { screen.username = username }
-        let storedPassword = credentialStore?.password(for: screen.id)
-        let creds = RFBCredentials(username: screen.username.isEmpty ? nil : screen.username,
-                                   password: password ?? storedPassword)
-        if remember, let password, case .saved = target { try? credentialStore?.setPassword(password, for: screen.id) }
+        let stored = credentialStore?.password(for: screen.id)
+        let creds = RFBCredentials(username: (username ?? initialCredentials?.username ?? screen.username).nilIfEmpty,
+                                   password: password ?? initialCredentials?.password ?? stored)
+        initialCredentials = nil
+        if remember, let password, target.isSaved {
+            do { try credentialStore?.setPassword(password, for: screen.id) }
+            catch { transferStatus = error.localizedDescription }
+        }
         self.screen = screen
+        _ = await establish(credentials: creds, status: "Connecting to \(target.displayName)…")
+    }
+
+    /// Stops a connection attempt in progress.
+    public func cancel() {
+        generation += 1
+        reconnectTask?.cancel()
+        let old = detach()
+        Task { await Self.shutDown(old) }
+        state = .disconnected(nil)
+    }
+
+    /// Trusts the SSH host key the user just reviewed, then connects.
+    public func approveHostKey(_ prompt: HostKeyPrompt) async {
+        do { try HostKeys.trust(prompt) } catch {
+            state = .disconnected("Couldn't save the host key: \(error.localizedDescription)")
+            return
+        }
+        await connect()
+    }
+
+    /// Supplies the SSH password (optionally saving it in the Keychain) and connects.
+    public func provideSSHPassword(_ password: String, remember: Bool) async {
+        sshPasswordOverride = password
+        if remember, target.isSaved { try? credentialStore?.setSSHPassword(password, for: screen.id) }
+        await connect()
+    }
+    private var sshPasswordOverride: String?
+
+    /// Returns true when connected.
+    private func establish(credentials creds: RFBCredentials, status: String) async -> Bool {
+        generation += 1
+        let gen = generation
+        userDisconnected = false
+        await Self.shutDown(detach())
+        guard gen == generation else { return false }
+        state = .connecting(status)
+        let screen = self.screen
+        var newTunnel: SSHTunnel?
 
         do {
-            let transport = try await makeTransport(for: screen)
-            let host = screen.ssh.enabled ? screen.ssh.host.ifEmpty(screen.host) : screen.host
-            let config = QualityPolicy.configuration(for: screen, host: host, viewOnly: viewOnly)
+            let (transport, tunnel) = try await makeTransport(for: screen, generation: gen)
+            newTunnel = tunnel
+            guard gen == generation else { tunnel?.stop(); await transport.close(); return false }
+            effectiveHost = screen.ssh.enabled ? screen.ssh.host.ifEmpty(screen.host) : screen.host
+            let config = QualityPolicy.configuration(for: screen, host: effectiveHost, viewOnly: viewOnly,
+                                                     pinSecurity: target.isSaved)
             let client = RFBClient(transport: transport, configuration: config, credentials: creds)
-            state = .connecting("Authenticating…")
+            state = .connecting(screen.ssh.enabled ? "Signing in through the secure tunnel…" : "Signing in…")
             let info = try await client.start()
+            guard gen == generation else { await client.disconnect(); tunnel?.stop(); return false }
+
             self.client = client
+            self.tunnel = tunnel
             self.info = info
-            framebuffer = Framebuffer(width: info.width, height: info.height)
+            lastCredentials = creds
+            framebufferBounds = RFBRect(x: 0, y: 0, width: info.width, height: info.height)
+            inferPlatform(from: info)
+            startPipelines(client: client, generation: gen)
             state = .connected
-            eventTask = Task { [weak self] in
-                for await event in client.events { self?.handle(event) }
-            }
+            return true
         } catch let error as RFBError {
-            await teardown()
+            newTunnel?.stop()
+            guard gen == generation else { return false }
             switch error {
             case .credentialsRequired(let needsUser):
                 state = .needsCredentials(needsUsername: needsUser, message: nil)
             case .authenticationFailed(let reason):
-                state = .needsCredentials(needsUsername: screen.authMethod == .macUser, message: reason)
+                state = .needsCredentials(needsUsername: screen.authMethod == .macUser || creds.username != nil, message: reason)
             default:
-                state = .disconnected(error.localizedDescription)
+                state = .disconnected(ConnectionErrorCopy.describe(error, name: target.displayName))
             }
+            return false
+        } catch let error as SSHTunnelError {
+            newTunnel?.stop()
+            guard gen == generation else { return false }
+            switch error {
+            case .unknownHostKey(let prompt): state = .needsHostKeyApproval(prompt)
+            case .exited(let m) where m.contains("Permission denied") && screen.ssh.usePassword:
+                state = .needsSSHPassword(message: "The SSH password was not accepted.")
+            default: state = .disconnected(error.localizedDescription)
+            }
+            return false
         } catch {
-            await teardown()
-            state = .disconnected(error.localizedDescription)
+            newTunnel?.stop()
+            guard gen == generation else { return false }
+            state = .disconnected(ConnectionErrorCopy.describe(error, name: target.displayName))
+            return false
         }
     }
 
-    private func makeTransport(for screen: SavedScreen) async throws -> RFBTransport {
+    private func inferPlatform(from info: RFBServerInfo) {
+        guard !target.isSaved, screen.platform == .other else { return }
+        if info.isAppleServer || info.securityType == .appleRemoteDesktop {
+            screen.platform = .mac
+        }
+    }
+
+    private func startPipelines(client: RFBClient, generation gen: Int) {
+        eventTask = Task { [weak self] in
+            for await event in client.events {
+                guard let self, self.generation == gen else { return }
+                self.handle(event, client: client)
+            }
+        }
+        let (stream, continuation) = AsyncStream.makeStream(of: Input.self, bufferingPolicy: .unbounded)
+        input = continuation
+        inputTask = Task {
+            for await i in stream {
+                switch i {
+                case .pointer(let x, let y, let b): await client.sendPointer(x: x, y: y, buttons: b)
+                case .scroll(let d, let x, let y, let n): await client.scroll(d, x: x, y: y, steps: n)
+                case .key(let k, let down): await client.sendKey(k, down: down)
+                case .tap(let k, let mods): await client.tapKey(k, modifiers: mods)
+                case .type(let t): await client.type(t)
+                case .clipboard(let t): await client.sendClipboard(t)
+                case .release(let keys): await client.releaseAll(keys: keys)
+                }
+            }
+        }
+        statsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let s = await client.statistics
+                guard let self, self.generation == gen else { return }
+                if s != self.statistics { self.statistics = s }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func makeTransport(for screen: SavedScreen, generation gen: Int) async throws -> (RFBTransport, SSHTunnel?) {
         #if canImport(Network)
         if screen.ssh.enabled {
             var opts = SSHTunnel.Options(sshHost: screen.ssh.host.ifEmpty(screen.host),
                                          username: screen.ssh.username.ifEmpty(screen.username))
             opts.sshPort = screen.ssh.port
             opts.targetPort = screen.port
-            if let name = screen.ssh.keyName { opts.privateKey = credentialStore?.sshKey(named: name) }
-            state = .connecting("Opening SSH tunnel…")
+            // Keys named by a link are honoured only for computers the user saved.
+            if let name = screen.ssh.keyName, target.isSaved { opts.privateKey = credentialStore?.sshKey(named: name) }
+            if screen.ssh.usePassword {
+                guard let pw = sshPasswordOverride ?? credentialStore?.sshPassword(for: screen.id) else {
+                    throw SSHTunnelError.exited("Permission denied (password required)")
+                }
+                opts.password = pw
+            }
+            sshPasswordOverride = nil
+            state = .connecting("Opening a secure tunnel to \(opts.sshHost)…")
             let tunnel = SSHTunnel(options: opts)
-            let port = try await tunnel.start()
-            self.tunnel = tunnel
-            let t = NetworkTransport(host: "127.0.0.1", port: port)
-            try await t.open()
-            return t
+            let socket = try await tunnel.start()
+            let t = NetworkTransport(unixSocketPath: socket)
+            do { try await t.open() } catch { tunnel.stop(); throw error }
+            return (t, tunnel)
         }
         if case .nearby(let computer) = target {
             let t = NetworkTransport(endpoint: computer.endpoint)
             try await t.open()
-            return t
+            return (t, nil)
+        }
+        if let name = screen.bonjourName, screen.host.isEmpty {
+            let t = NetworkTransport(endpoint: .service(name: name, type: "_rfb._tcp", domain: "local.", interface: nil))
+            try await t.open()
+            return (t, nil)
         }
         let t = NetworkTransport(host: screen.host, port: screen.port)
         try await t.open()
-        return t
+        return (t, nil)
         #else
         throw RFBError.connectionFailed("No network transport on this platform")
         #endif
@@ -193,18 +355,22 @@ public final class RemoteSession: Identifiable {
 
     // MARK: Events
 
-    private func handle(_ event: RFBEvent) {
+    private func handle(_ event: RFBEvent, client: RFBClient) {
         switch event {
-        case .framebufferUpdated(let fb, _):
-            framebuffer = fb
+        case .frameReady:
+            // Take the frame, render it, and let it go: the decoder's buffer stays uniquely
+            // owned, so later updates don't have to copy it.
+            guard let f = client.frames.take() else { return }
             frameCount += 1
             #if canImport(CoreGraphics)
-            image = fb.makeCGImage()
+            image = f.framebuffer.makeCGImage()
             #endif
         case .framebufferResized(let w, let h):
             info?.width = w; info?.height = h
+            framebufferBounds = RFBRect(x: 0, y: 0, width: w, height: h)
         case .cursorChanged(let c):
             cursor = c
+            cursorGeneration += 1
             #if canImport(CoreGraphics)
             cursorImage = c.makeCGImage()
             #endif
@@ -220,47 +386,81 @@ public final class RemoteSession: Identifiable {
             lastRemoteClipboard = text
             onRemoteClipboard?(text)
         case .disconnected(let error):
-            if case .connected = state { state = .disconnected(error?.localizedDescription) }
-            Task { await self.teardown() }
+            let wasConnected = state == .connected
+            let old = detach()
+            Task { await Self.shutDown(old) }
+            if wasConnected && !userDisconnected, let creds = lastCredentials {
+                scheduleReconnect(credentials: creds, reason: error)
+            } else if wasConnected {
+                state = .disconnected(error.map { ConnectionErrorCopy.describe($0, name: target.displayName) })
+            }
         }
-        if let client { Task { self.statistics = await client.statistics } }
+    }
+
+    /// Re-establishes a dropped connection with the credentials that worked, backing off.
+    private func scheduleReconnect(credentials: RFBCredentials, reason: RFBError?) {
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            for attempt in 1...Self.maxReconnectAttempts {
+                try? await Task.sleep(for: .seconds(Double(1 << (attempt - 1))))
+                guard let self, !Task.isCancelled else { return }
+                let ok = await self.establish(credentials: credentials,
+                                              status: "Connection lost. Reconnecting (attempt \(attempt) of \(Self.maxReconnectAttempts))…")
+                if ok || Task.isCancelled { return }
+                if case .needsCredentials = self.state { return }
+                if case .needsHostKeyApproval = self.state { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.state = .disconnected(reason.map { ConnectionErrorCopy.describe($0, name: self.target.displayName) }
+                                       ?? "The connection to \(self.target.displayName) was lost.")
+        }
+    }
+
+    /// Call when the app returns to the foreground or the Mac wakes: forces a round-trip so a
+    /// connection that died while suspended is noticed (and reconnected) right away.
+    public func checkConnection() {
+        guard let client, state == .connected else { return }
+        Task { try? await client.requestUpdate(incremental: true) }
     }
 
     // MARK: Input (coordinates are relative to `visibleRect`)
 
+    private func enqueue(_ i: Input) {
+        guard !viewOnly, state == .connected else { return }
+        input?.yield(i)
+    }
+
     public func pointer(x: Int, y: Int, buttons: UInt8) {
-        guard let client, !viewOnly else { return }
         let r = visibleRect
-        Task { await client.sendPointer(x: x + r.x, y: y + r.y, buttons: buttons) }
+        enqueue(.pointer(x: x + r.x, y: y + r.y, buttons: buttons))
     }
 
     public func scroll(_ direction: RFBClient.ScrollDirection, x: Int, y: Int, steps: Int = 1) {
-        guard let client, !viewOnly else { return }
         let r = visibleRect
-        Task { await client.scroll(direction, x: x + r.x, y: y + r.y, steps: steps) }
+        enqueue(.scroll(direction, x: x + r.x, y: y + r.y, steps: steps))
     }
 
-    public func key(_ keysym: UInt32, down: Bool) {
-        guard let client, !viewOnly else { return }
-        Task { await client.sendKey(keysym, down: down) }
-    }
+    public func key(_ keysym: UInt32, down: Bool) { enqueue(.key(keysym, down: down)) }
 
     public func send(_ shortcut: RemoteShortcut) {
-        guard let client, !viewOnly else { return }
-        let mods = shortcut.resolvedModifiers(screen.effectiveCommandKey)
-        Task { await client.tapKey(shortcut.keysym, modifiers: mods) }
+        enqueue(.tap(shortcut.keysym, modifiers: shortcut.resolvedModifiers(screen.effectiveCommandKey)))
     }
 
-    public func type(_ text: String) {
-        guard let client, !viewOnly else { return }
-        Task { await client.type(text) }
-    }
+    public func type(_ text: String) { enqueue(.type(text)) }
+
+    /// Releases held keys and mouse buttons (focus loss, app switch).
+    public func releaseAll(keys: [UInt32]) { enqueue(.release(keys)) }
 
     /// Pushes local clipboard text to the remote computer ("Send Clipboard").
     public func sendClipboard(_ text: String) {
-        guard let client, !viewOnly else { return }
         lastRemoteClipboard = text
-        Task { await client.sendClipboard(text) }
+        enqueue(.clipboard(text))
+    }
+
+    /// Changes how ⌘ is sent for the rest of the session (and remembers it for saved computers).
+    public var commandKey: CommandKeyMapping {
+        get { screen.effectiveCommandKey }
+        set { screen.commandKey = newValue }
     }
 
     /// Requests the remote desktop be resized to fit the window (when the server supports it).
@@ -280,16 +480,17 @@ public final class RemoteSession: Identifiable {
 
     private func applyConfiguration() {
         guard let client else { return }
-        let config = QualityPolicy.configuration(for: screen, viewOnly: viewOnly)
+        let config = QualityPolicy.configuration(for: screen, host: effectiveHost, viewOnly: viewOnly,
+                                                 pinSecurity: target.isSaved)
         Task { try? await client.update(configuration: config) }
     }
 
     // MARK: File transfer
 
-    /// Uploads dropped files over SSH (requires the screen's SSH tunnel settings).
+    /// Uploads dropped files over SSH (requires the computer's SSH tunnel settings).
     public func upload(files: [URL]) async {
-        guard screen.ssh.enabled else {
-            transferStatus = "File transfer needs an SSH connection — enable it in the screen's settings."
+        guard screen.ssh.enabled, target.isSaved else {
+            transferStatus = "File transfer needs an SSH connection. Turn it on in this computer's settings."
             return
         }
         let names = files.map(\.lastPathComponent).joined(separator: ", ")
@@ -309,25 +510,85 @@ public final class RemoteSession: Identifiable {
 
     /// Runs the on-disconnect action (lock / log out) and closes the connection.
     public func disconnect(runAction: Bool = true) async {
-        if runAction, let client, !viewOnly,
+        userDisconnected = true
+        reconnectTask?.cancel()
+        if runAction, let client, !viewOnly, state == .connected,
            let shortcut = RemoteShortcut.forDisconnectAction(screen.disconnectAction, platform: screen.platform) {
             await client.tapKey(shortcut.keysym, modifiers: shortcut.resolvedModifiers(screen.effectiveCommandKey))
             try? await Task.sleep(for: .milliseconds(250))
         }
-        await teardown()
+        generation += 1
+        await Self.shutDown(detach())
         state = .disconnected(nil)
     }
 
-    private func teardown() async {
-        eventTask?.cancel()
-        eventTask = nil
-        if let client { await client.disconnect() }
+    /// Synchronous teardown for app termination: stops the SSH process immediately.
+    public func terminate() {
+        userDisconnected = true
+        generation += 1
+        reconnectTask?.cancel()
+        let old = detach()
+        old.tunnel?.stop()
+        Task { await Self.shutDown(old) }
+    }
+
+    private typealias Resources = (client: RFBClient?, tunnel: SSHTunnel?)
+
+    /// Detaches everything belonging to the current connection (synchronously, so a later
+    /// connection can never be torn down by a stale cleanup) and returns it for shutdown.
+    private func detach() -> Resources {
+        eventTask?.cancel(); eventTask = nil
+        statsTask?.cancel(); statsTask = nil
+        input?.finish(); input = nil
+        inputTask?.cancel(); inputTask = nil
+        let old = (client, tunnel)
         client = nil
-        tunnel?.stop()
         tunnel = nil
+        return old
+    }
+
+    private static func shutDown(_ r: Resources) async {
+        if let c = r.client { await c.disconnect() }
+        r.tunnel?.stop()
+    }
+}
+
+/// Turns transport and protocol failures into messages that say what to do next.
+public enum ConnectionErrorCopy {
+    public static func describe(_ error: Error, name: String) -> String {
+        guard let rfb = error as? RFBError else { return error.localizedDescription }
+        switch rfb {
+        case .connectionFailed(let m):
+            let lower = m.lowercased()
+            if lower.contains("refused") {
+                return "\(name) refused the connection. Make sure Screen Sharing (or its VNC server) is turned on."
+            }
+            if lower.contains("timed out") || lower.contains("unreachable") || lower.contains("host is down") {
+                return "\(name) isn't reachable. Check the address and your network or VPN."
+            }
+            if lower.contains("nodename") || lower.contains("dns") || lower.contains("not known") {
+                return "Couldn't find “\(name)”. Check the computer's name or address."
+            }
+            if lower.contains("local network") || lower.contains("policy") {
+                return "Farsight isn't allowed to reach devices on your local network. Turn on Local Network access for Farsight in Settings › Privacy & Security."
+            }
+            if lower.contains("did not respond") {
+                return "\(name) accepted the connection but didn't respond. It may not be a screen-sharing server."
+            }
+            return "Couldn't connect to \(name): \(m)"
+        case .closed:
+            return "\(name) closed the connection."
+        case .noSupportedSecurityType:
+            return "\(name) asked for a sign-in method Farsight doesn't support."
+        case .protocolViolation(let m):
+            return "\(name) sent data Farsight couldn't understand, so the session was closed for safety. (\(m))"
+        default:
+            return rfb.localizedDescription
+        }
     }
 }
 
 extension String {
     func ifEmpty(_ fallback: String) -> String { isEmpty ? fallback : self }
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

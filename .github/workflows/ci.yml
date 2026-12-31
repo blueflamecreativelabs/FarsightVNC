@@ -5,18 +5,65 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: macos-15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            .build-ios
+            .build-xros
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ hashFiles('Sources/**/*.swift') }}
+          restore-keys: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
       - name: Toolchain
         run: swift --version
+      - name: Version is consistent
+        run: |
+          v="$(tr -d '[:space:]' < VERSION)"
+          grep -q "\"$v\"" Sources/FarsightCore/Version.swift
+          grep -q "MARKETING_VERSION: \"$v\"" project.yml
       - name: Build
         run: swift build
       - name: Test
         run: swift test
+      - name: Test (Thread Sanitizer)
+        run: swift test --sanitize=thread --scratch-path .build-tsan
       - name: Build iOS libraries
         run: swift build --target FarsightUI --triple arm64-apple-ios17.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)" --scratch-path .build-ios
+      - name: Build visionOS libraries
+        run: swift build --target FarsightUI --triple arm64-apple-xros1.0 --sdk "$(xcrun --sdk xros --show-sdk-path)" --scratch-path .build-xros
+        continue-on-error: true
       - name: Package macOS app
         run: scripts/make-app.sh release
+      - name: XcodeGen project generates
+        run: |
+          brew install xcodegen
+          xcodegen generate --quiet
+
+  e2e:
+    # Real-server regression: the CLI against QEMU's built-in VNC server, every encoding.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: brew install qemu
+      - name: Screenshot QEMU with each encoding
+        run: |
+          swift build --product farsight
+          BIN="$(swift build --show-bin-path)/farsight"
+          qemu-system-x86_64 -display none -vnc 127.0.0.1:7 -m 64 &
+          sleep 5
+          "$BIN" info vnc://127.0.0.1:5907
+          for e in raw hextile zlib tight zrle; do
+            "$BIN" screenshot vnc://127.0.0.1:5907 "shot-$e.png" --wait 2 --encoding "$e"
+            test -s "shot-$e.png"
+          done

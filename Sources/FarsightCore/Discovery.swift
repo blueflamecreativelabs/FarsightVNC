@@ -24,6 +24,8 @@ public final class NearbyBrowser {
     public private(set) var computers: [DiscoveredComputer] = []
     public private(set) var isBrowsing = false
     public private(set) var lastError: String?
+    /// When browsing began, so the UI can explain an empty result after a while.
+    public private(set) var startedAt: Date?
 
     private var browsers: [NWBrowser] = []
     private var byType: [String: [DiscoveredComputer]] = [:]
@@ -35,6 +37,8 @@ public final class NearbyBrowser {
     public func start() {
         guard browsers.isEmpty else { return }
         isBrowsing = true
+        startedAt = Date()
+        lastError = nil
         for type in Self.serviceTypes {
             let browser = NWBrowser(for: .bonjour(type: type, domain: nil), using: .tcp)
             browser.browseResultsChangedHandler = { [weak self] results, _ in
@@ -46,8 +50,16 @@ public final class NearbyBrowser {
                 Task { @MainActor in self?.update(type: type, found) }
             }
             browser.stateUpdateHandler = { [weak self] state in
-                if case .failed(let e) = state {
-                    Task { @MainActor in self?.lastError = e.localizedDescription }
+                switch state {
+                case .failed(let e), .waiting(let e):
+                    let message: String
+                    if case .dns(let code) = e, code == -65570 /* kDNSServiceErr_PolicyDenied */ {
+                        message = "Farsight isn't allowed to look for computers on your network. Turn on Local Network access for Farsight in Settings › Privacy & Security."
+                    } else {
+                        message = e.localizedDescription
+                    }
+                    Task { @MainActor in self?.lastError = message }
+                default: break
                 }
             }
             browser.start(queue: .main)

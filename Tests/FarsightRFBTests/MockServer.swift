@@ -2,21 +2,33 @@ import Foundation
 @testable import FarsightRFB
 
 /// An in-memory transport that replays scripted server bytes and records client bytes.
+///
+/// By default the peer "hangs up" when the script runs out. With `holdOpen`, `receive` blocks
+/// instead (like a quiet server), until `close()` — so tests can keep the session alive.
 actor ScriptedTransport: RFBTransport {
     private var inbound: [UInt8]
     private(set) var outbound: [UInt8] = []
+    private let holdOpen: Bool
+    private(set) var closed = false
 
-    init(_ script: [UInt8]) { inbound = script }
+    init(_ script: [UInt8], holdOpen: Bool = false) {
+        inbound = script
+        self.holdOpen = holdOpen
+    }
 
     func receive(maxLength: Int) async throws -> Data {
-        guard !inbound.isEmpty else { return Data() }
+        while inbound.isEmpty && holdOpen && !closed {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        guard !inbound.isEmpty, !closed else { return Data() }
         let n = min(maxLength, inbound.count)
         defer { inbound.removeFirst(n) }
         return Data(inbound.prefix(n))
     }
 
+    func feed(_ bytes: [UInt8]) { inbound += bytes }
     func send(_ data: Data) async throws { outbound.append(contentsOf: data) }
-    func close() async {}
+    func close() async { closed = true }
 }
 
 /// Builds server-to-client byte sequences.
@@ -55,10 +67,26 @@ func firstFrame(_ script: ServerScript) async throws -> Framebuffer {
     let client = RFBClient(transport: ScriptedTransport(script.bytes))
     try await client.start()
     for await event in client.events {
-        if case .framebufferUpdated(let fb, _) = event { return fb }
-        if case .disconnected(let e) = event { throw e ?? RFBError.closed }
+        if case .frameReady = event, let f = client.frames.take() { return f.framebuffer }
+        if case .disconnected(let e) = event {
+            if let f = client.frames.take() { return f.framebuffer }
+            throw e ?? RFBError.closed
+        }
     }
     throw RFBError.closed
+}
+
+/// Runs the whole script and returns the last frame plus how the session ended.
+func finalFrame(_ client: RFBClient) async -> (frame: Framebuffer?, error: RFBError?) {
+    var latest: Framebuffer?
+    for await event in client.events {
+        if case .frameReady = event, let f = client.frames.take() { latest = f.framebuffer }
+        if case .disconnected(let e) = event {
+            if let f = client.frames.take() { latest = f.framebuffer }
+            return (latest, e)
+        }
+    }
+    return (latest, nil)
 }
 
 import CZlib

@@ -3,8 +3,16 @@ import Foundation
 
 /// Buffered, big-endian reader over an `RFBTransport`.
 ///
-/// Only ever used serially from the `RFBClient` actor's receive loop.
+/// Concurrency contract: a `ByteStream` is owned by exactly one reader at a time — the
+/// `RFBClient` handshake, then its receive loop. Its methods are `nonisolated async`, so they
+/// run off the actor; nothing else (including other `RFBClient` methods) may touch it. That
+/// invariant is what makes `@unchecked Sendable` sound here, and `RFBClient` keeps every
+/// value it needs elsewhere (byte counts, framebuffer bounds) in its own actor state.
 final class ByteStream: @unchecked Sendable {
+    /// Largest single read we will buffer. Every legitimate RFB field is far smaller once
+    /// rectangles are clipped to the framebuffer; this stops a hostile length field from
+    /// forcing a multi-gigabyte allocation.
+    static let maxRead = 128 << 20
     private let transport: RFBTransport
     private var buffer = [UInt8]()
     private var offset = 0
@@ -34,6 +42,7 @@ final class ByteStream: @unchecked Sendable {
 
     func read(_ n: Int) async throws -> [UInt8] {
         guard n > 0 else { return [] }
+        guard n <= Self.maxRead else { throw RFBError.protocolViolation("Field of \(n) bytes exceeds limit") }
         try await fill(atLeast: n)
         let out = Array(buffer[offset..<offset + n])
         offset += n
@@ -41,11 +50,16 @@ final class ByteStream: @unchecked Sendable {
         return out
     }
 
+    /// Discards `n` bytes without buffering them all at once.
     func skip(_ n: Int) async throws {
-        guard n > 0 else { return }
-        try await fill(atLeast: n)
-        offset += n
-        bytesRead += n
+        var remaining = n
+        while remaining > 0 {
+            let step = min(remaining, 1 << 20)
+            try await fill(atLeast: step)
+            offset += step
+            bytesRead += step
+            remaining -= step
+        }
     }
 
     func u8() async throws -> UInt8 {
@@ -70,13 +84,21 @@ final class ByteStream: @unchecked Sendable {
 
     /// Reads `count` 32bpp little-endian pixels (the format FarsightRFB always negotiates).
     func pixels(_ count: Int) async throws -> [UInt32] {
-        let bytes = try await read(count * 4)
-        var out = [UInt32](repeating: 0, count: count)
-        bytes.withUnsafeBytes { raw in
-            for i in 0..<count {
-                out[i] = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)) | 0xFF00_0000
+        guard count > 0 else { return [] }
+        guard count <= Self.maxRead / 4 else { throw RFBError.protocolViolation("Pixel run of \(count) exceeds limit") }
+        try await fill(atLeast: count * 4)
+        // Decode straight out of the receive buffer: no intermediate byte array.
+        let out = [UInt32](unsafeUninitializedCapacity: count) { dst, initialized in
+            buffer.withUnsafeBytes { raw in
+                let base = offset
+                for i in 0..<count {
+                    dst[i] = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: base + i * 4, as: UInt32.self)) | 0xFF00_0000
+                }
             }
+            initialized = count
         }
+        offset += count * 4
+        bytesRead += count * 4
         return out
     }
 

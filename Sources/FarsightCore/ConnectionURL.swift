@@ -34,9 +34,19 @@ public struct ConnectionURL: Equatable, Sendable {
         }
         guard let host = comps.host ?? (comps.path.isEmpty ? nil : comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))),
               !host.isEmpty else { return nil }
-        self.host = host.removingPercentEncoding ?? host
+        let decodedHost = host.removingPercentEncoding ?? host
+        let user = comps.user?.removingPercentEncoding
+        // Links are untrusted input that can end up on an ssh command line: reject anything
+        // that isn't a plain host name / address or user name (e.g. "-oProxyCommand=…").
+        if kind != .saved || decodedHost.contains(".") || decodedHost.contains(":") {
+            guard SSHValidation.isValidHost(decodedHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")))
+            else { return nil }
+        }
+        guard decodedHost.first != "-", !decodedHost.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        if let user, !SSHValidation.isValidUsername(user) { return nil }
+        self.host = decodedHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         port = comps.port.flatMap { UInt16(exactly: $0) }
-        username = comps.user?.removingPercentEncoding
+        username = user
         password = comps.password?.removingPercentEncoding
         for item in comps.queryItems ?? [] {
             switch item.name {

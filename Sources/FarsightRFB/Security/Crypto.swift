@@ -63,9 +63,11 @@ enum RFBCrypto {
         let keyLength = prime.count
         let p = BigUInt(bytes: prime)
         let g = BigUInt(bytes: generator)
+        let y = BigUInt(bytes: serverPublicKey)
+        try validateDiffieHellman(prime: p, keyLength: keyLength, generator: g, serverKey: y)
         let priv = BigUInt(bytes: privateKey ?? randomBytes(keyLength))
-        let pub = g.power(priv, modulus: p)
-        let shared = BigUInt(bytes: serverPublicKey).power(priv, modulus: p)
+        let pub = try g.power(priv, modulus: p)
+        let shared = try y.power(priv, modulus: p)
         let aesKey = md5(shared.bytes(length: keyLength))
 
         var credentials = padding ?? randomBytes(128)
@@ -82,6 +84,22 @@ enum RFBCrypto {
 }
 
 extension RFBCrypto {
+    /// Smallest DH group we accept for ARD. macOS uses 1024-bit groups; anything below 512
+    /// bits is trivially breakable and only a downgrade attack would send it.
+    static let minimumARDKeyLength = 64
+
+    /// Rejects degenerate Diffie-Hellman parameters a hostile server could use to force a
+    /// predictable shared secret (and hence decrypt the account password).
+    static func validateDiffieHellman(prime p: BigUInt, keyLength: Int, generator g: BigUInt, serverKey y: BigUInt) throws {
+        func fail(_ why: String) -> RFBError { .authenticationFailed("Server sent unsafe key-exchange parameters (\(why))") }
+        guard keyLength >= minimumARDKeyLength, p.bitWidth > (keyLength - 1) * 8 else { throw fail("group too small") }
+        guard p.isOdd else { throw fail("even modulus") }
+        let pMinus1 = p.decremented
+        let two = BigUInt(2)
+        guard two <= g, g < pMinus1 else { throw fail("bad generator") }
+        guard two <= y, y < pMinus1 else { throw fail("bad public key") }
+    }
+
     /// ECB decryption — used by tests to play the server side of ARD authentication.
     static func ecbDecrypt(algorithm: Cipher, key: [UInt8], input: [UInt8]) throws -> [UInt8] {
         #if canImport(CommonCrypto)

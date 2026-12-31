@@ -47,17 +47,72 @@ import Testing
 
     @Test func securitySelection() throws {
         let both: [UInt8] = [30, 2, 1]
-        #expect(try RFBClient.chooseSecurity(offered: both, credentials: .init(username: "me", password: "pw"), allowNone: true) == .appleRemoteDesktop)
-        #expect(try RFBClient.chooseSecurity(offered: both, credentials: .init(password: "pw"), allowNone: true) == .vncAuthentication)
-        #expect(try RFBClient.chooseSecurity(offered: both, credentials: .none, allowNone: true) == .none)
+        #expect(try RFBClient.chooseSecurity(offered: both, credentials: .init(username: "me", password: "pw")) == .appleRemoteDesktop)
+        #expect(try RFBClient.chooseSecurity(offered: both, credentials: .init(password: "pw")) == .vncAuthentication)
+        #expect(try RFBClient.chooseSecurity(offered: both, credentials: .none) == .none)
         #expect(throws: RFBError.credentialsRequired(needsUsername: true)) {
-            try RFBClient.chooseSecurity(offered: [30, 35], credentials: .none, allowNone: true)
+            try RFBClient.chooseSecurity(offered: [30, 35], credentials: .none)
         }
         #expect(throws: RFBError.credentialsRequired(needsUsername: false)) {
-            try RFBClient.chooseSecurity(offered: [2, 1], credentials: .none, allowNone: false)
+            try RFBClient.chooseSecurity(offered: [2, 1], credentials: .none, allowed: [.vncAuthentication])
         }
         #expect(throws: RFBError.noSupportedSecurityType([19])) {
-            try RFBClient.chooseSecurity(offered: [19], credentials: .none, allowNone: true)
+            try RFBClient.chooseSecurity(offered: [19], credentials: .none)
+        }
+    }
+
+    /// A macOS account password must never be sent through weak VNC authentication.
+    @Test func accountPasswordNeverDowngradedToVNCAuth() {
+        #expect(throws: RFBError.self) {
+            try RFBClient.chooseSecurity(offered: [2], credentials: .init(username: "me", password: "pw"))
+        }
+    }
+
+    /// A computer pinned to Mac login refuses a server that suddenly offers no authentication.
+    @Test func pinnedSecurityRejectsDowngradeToNone() {
+        #expect(throws: RFBError.self) {
+            try RFBClient.chooseSecurity(offered: [1], credentials: .init(username: "me", password: "pw"),
+                                         allowed: [.appleRemoteDesktop])
+        }
+    }
+
+    /// RFB 3.3 servers choose the type themselves; a disallowed choice must still be refused.
+    @Test func rfb33ServerChosenTypeIsChecked() async {
+        var s = ServerScript()
+        s.text("RFB 003.003\n"); s.u32(1) // server dictates None
+        var cfg = RFBConfiguration(); cfg.allowedSecurityTypes = [.vncAuthentication]
+        await #expect(throws: RFBError.self) {
+            try await RFBClient(transport: ScriptedTransport(s.bytes), configuration: cfg,
+                                credentials: .init(password: "pw")).start()
+        }
+    }
+
+    /// A server that accepts TCP and then says nothing must not hang the handshake forever.
+    @Test func silentServerTimesOut() async {
+        var cfg = RFBConfiguration(); cfg.handshakeTimeout = 1
+        let started = Date()
+        await #expect(throws: RFBError.connectionFailed("The server accepted the connection but did not respond")) {
+            try await RFBClient(transport: ScriptedTransport([], holdOpen: true), configuration: cfg).start()
+        }
+        #expect(Date().timeIntervalSince(started) < 5)
+    }
+
+    /// Hostile Diffie-Hellman parameters (even or tiny modulus, degenerate keys) are rejected
+    /// with an error rather than a crash.
+    @Test func hostileARDParametersAreRejected() {
+        let p64 = [UInt8](repeating: 0xFF, count: 64)
+        var even = p64; even[63] = 0xFE
+        let cases: [(g: [UInt8], p: [UInt8], y: [UInt8])] = [
+            ([0, 2], [0x04], [0x01]),                                         // tiny + even (used to trap)
+            ([0, 2], even, [UInt8](repeating: 0x11, count: 64)),             // even modulus
+            ([0, 1], p64, [UInt8](repeating: 0x11, count: 64)),              // generator 1
+            ([0, 2], p64, [UInt8](repeating: 0, count: 63) + [1]),           // server key 1
+            ([0, 2], p64, [0xFF] + [UInt8](repeating: 0xFF, count: 62) + [0xFE]), // server key p-1
+        ]
+        for c in cases {
+            #expect(throws: RFBError.self) {
+                _ = try RFBCrypto.ardResponse(generator: c.g, prime: c.p, serverPublicKey: c.y, username: "u", password: "p")
+            }
         }
     }
 
@@ -101,7 +156,7 @@ import Testing
         #expect(try RFBCrypto.ecbDecrypt(algorithm: .des, key: key, input: response) == challenge)
     }
 
-    @Test func modularExponentiationMatchesNaive() {
+    @Test func modularExponentiationMatchesNaive() throws {
         func naive(_ b: UInt64, _ e: UInt64, _ m: UInt64) -> UInt64 {
             var r: UInt64 = 1, base = b % m, e = e
             while e > 0 {
@@ -111,13 +166,13 @@ import Testing
             }
             return r
         }
-        #expect(BigUInt(4).power(BigUInt(13), modulus: BigUInt(497)) == BigUInt(445))
+        #expect(try BigUInt(4).power(BigUInt(13), modulus: BigUInt(497)) == BigUInt(445))
         var rng = SystemRandomNumberGenerator()
         for _ in 0..<200 {
             let m = UInt64.random(in: 3...UInt64(UInt32.max), using: &rng) | 1
             let b = UInt64.random(in: 0...UInt64(UInt32.max), using: &rng)
             let e = UInt64.random(in: 0...UInt64.max, using: &rng)
-            #expect(BigUInt(b).power(BigUInt(e), modulus: BigUInt(m)) == BigUInt(naive(b, e, m)))
+            #expect(try BigUInt(b).power(BigUInt(e), modulus: BigUInt(m)) == BigUInt(naive(b, e, m)))
         }
     }
 
@@ -135,13 +190,13 @@ import Testing
         }
         let g = BigUInt(2), p = BigUInt(bytes: prime)
         let serverPriv = BigUInt(bytes: RFBCrypto.randomBytes(128))
-        let serverPub = g.power(serverPriv, modulus: p).bytes(length: 128)
+        let serverPub = try g.power(serverPriv, modulus: p).bytes(length: 128)
 
         let (cipher, clientPub) = try RFBCrypto.ardResponse(generator: [0, 2], prime: prime, serverPublicKey: serverPub,
                                                             username: "alice", password: "hunter2")
         #expect(cipher.count == 128 && clientPub.count == 128)
 
-        let shared = BigUInt(bytes: clientPub).power(serverPriv, modulus: p).bytes(length: 128)
+        let shared = try BigUInt(bytes: clientPub).power(serverPriv, modulus: p).bytes(length: 128)
         let plain = try RFBCrypto.ecbDecrypt(algorithm: .aes128, key: RFBCrypto.md5(shared), input: cipher)
         #expect(String(decoding: plain[0..<plain[0..<64].firstIndex(of: 0)!], as: UTF8.self) == "alice")
         #expect(String(decoding: plain[64..<plain[64..<128].firstIndex(of: 0)!], as: UTF8.self) == "hunter2")

@@ -2,7 +2,9 @@
 
 **See and control your computers from anywhere.** Farsight is an open-source VNC / Screen Sharing client for Mac, iPhone, iPad and Apple Vision Pro, written in pure Swift.
 
-It's inspired by the polish of commercial Apple-platform remote-desktop apps: a library of your computers, automatic discovery, Mac-account sign-in, touch and trackpad cursor modes, a shared clipboard, multi-display selection and SSH tunneling. Every byte of the protocol stack is open and auditable.
+<p align="center"><img src="docs/images/icon-1024.png" width="160" alt="Farsight app icon: a horizon with a rising sun"></p>
+
+Farsight aims for the polish people expect from native Apple-platform remote-desktop apps: a library of your computers, automatic discovery, Mac-account sign-in, touch and trackpad cursor modes, a shared clipboard, multi-display selection and SSH tunneling. Every byte of the protocol stack is open and auditable.
 
 > Farsight is an independent project. It is not affiliated with, endorsed by, or connected to Edovia Inc. or its *Screens* app. All product names are trademarks of their respective owners.
 
@@ -10,9 +12,9 @@ It's inspired by the polish of commercial Apple-platform remote-desktop apps: a 
 
 - **Pure-Swift RFB engine** (`FarsightRFB`): RFB 3.3 / 3.7 / 3.8, plus Apple's 3.889 handshake. It decodes **Tight (incl. JPEG), ZRLE, Hextile, Zlib, RRE, CopyRect and Raw**, and supports the Cursor, DesktopSize, ExtendedDesktopSize, LastRect, DesktopName and **Extended Clipboard (UTF-8)** pseudo-encodings. No C VNC library.
 - **Sign in to a Mac with your account name and password** (Apple Remote Desktop Diffie-Hellman / AES auth, security type 30), or with a classic VNC password.
-- **Library**: saved screens, groups, favorites, tags, search, Recents, and **Nearby** Bonjour discovery of Macs with Screen Sharing enabled.
+- **Library**: saved computers with live previews, groups, favorites, tags, search, Recents, and **Nearby** Bonjour discovery of Macs with Screen Sharing enabled.
 - **Quick Connect** and **links**: `farsight://`, `vnc://` and `ssh://` URLs, with `?observe=true`, `?ssh-key=`, `?guest=true` and `?vnc-port=`.
-- **Secure connections** through an SSH tunnel. Keys are stored in the Keychain and referenced by name.
+- **Secure connections** through an SSH tunnel (macOS) with a key, ssh-agent or a Keychain-saved password. Farsight shows a new server's fingerprint and asks before trusting it.
 - **Shared clipboard** in both directions, plus manual *Send / Get Clipboard*.
 - **Multi-display**: show all displays or a single one (⌃⇧0 … ⌃⇧9), remember the last display, or resize the remote desktop to fit your window.
 - **Adaptive quality**: reduce quality *Always*, *Only When Connecting Remotely* or *Never*, with Lossless / High / Balanced / Low image settings.
@@ -59,11 +61,13 @@ open FarsightVNC.xcodeproj
 
 | URL | Does |
 |---|---|
-| `farsight://Studio-Mac` | Opens the saved screen named (or with host) `Studio-Mac` |
+| `farsight://Studio-Mac` | Opens the saved computer named (or with host) `Studio-Mac` |
 | `vnc://[user[:pass]@]host[:port]` | Connects to an unsaved computer (default port 5900) |
-| `ssh://[user@]sshhost[:sshport]` | Connects through an SSH tunnel to the VNC server on that host |
+| `ssh://[user@]sshhost[:sshport]` | Connects through an SSH tunnel to the VNC server on that host (Quick Connect, or `farsight://` links) |
 
 Query options (case-sensitive): `observe=true` (view only), `ssh-key=<stored key name>`, `guest=true`, `vnc-port=<port>`. URL-encode values that contain spaces. *Share Link* never includes your password.
+
+Links that point at a computer in your library open it directly. Any other link shows the destination and asks before connecting. Links can't choose one of your stored SSH keys, and they never get file upload or shared-clipboard access until you save the computer.
 
 ## CLI
 
