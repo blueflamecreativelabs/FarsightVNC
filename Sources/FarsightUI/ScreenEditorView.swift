@@ -45,7 +45,7 @@ struct ScreenEditorView: View {
                                 .font(.caption).foregroundStyle(.orange)
                         }
                     }
-                    Picker("Platform", selection: Binding(get: { screen.platform }, set: setPlatform)) {
+                    Picker("Platform", selection: Binding(get: { screen.platform }, set: { setPlatform($0) })) {
                         ForEach(RemotePlatform.allCases) { Label($0.displayName, systemImage: $0.symbolName).tag($0) }
                     }
                 } header: { Text("Computer") }
