@@ -20,4 +20,20 @@ public enum NetworkLocality {
         }
         return false
     }
+
+    /// Hosts reached over an encrypted overlay network (Tailscale's CGNAT range and MagicDNS
+    /// names), where VNC's own lack of encryption doesn't expose the session.
+    public static func isEncryptedOverlay(_ host: String) -> Bool {
+        let h = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if h.hasSuffix(".ts.net") || h.hasPrefix("fd7a:115c:a1e0:") { return true }
+        let parts = h.split(separator: ".")
+        let octets = parts.compactMap { Int($0) }
+        return parts.count == 4 && octets.count == 4 && octets[0] == 100 && (64...127).contains(octets[1])
+    }
+
+    /// Whether a session to this host without an SSH tunnel crosses networks the user may not
+    /// trust (worth warning about), as opposed to the local network or an encrypted overlay.
+    public static func needsEncryptionWarning(_ host: String) -> Bool {
+        !isLocal(host) && !isEncryptedOverlay(host)
+    }
 }

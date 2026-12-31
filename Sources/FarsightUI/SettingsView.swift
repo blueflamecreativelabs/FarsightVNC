@@ -33,7 +33,7 @@ public struct SettingsView: View {
                     Text("On This Device").tag(LibraryStorage.local.rawValue)
                 }
             } header: { Text("Library") } footer: {
-                Text(model.storageNotice ?? "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected); SSH keys never leave this device. Takes effect after relaunch.")
+                Text(model.storageNotice ?? Self.storageFooter)
             }
             Section {
                 Toggle("Show screen previews in the library", isOn: $showPreviews)
@@ -119,6 +119,14 @@ public struct SettingsView: View {
         }
         #if os(macOS)
         .frame(width: 520, height: 560)
+        #endif
+    }
+
+    private static var storageFooter: String {
+        #if os(macOS)
+        "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected); SSH keys never leave this Mac. Takes effect after relaunch."
+        #else
+        "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected). Takes effect after relaunch."
         #endif
     }
 

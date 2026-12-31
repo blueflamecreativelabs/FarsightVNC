@@ -151,9 +151,26 @@ public final class RemoteSession: Identifiable {
         if target.screen.rememberDisplay { selectedDisplay = target.screen.lastDisplay }
     }
 
-    public var title: String { info?.name.isEmpty == false ? info!.name : target.displayName }
+    /// The window title. A saved computer always shows the name the user gave it: the server's
+    /// desktop name is attacker-controlled and could impersonate another saved computer.
+    public var title: String {
+        if target.isSaved { return target.displayName }
+        let serverName = ServerText.sanitize(info?.name ?? "", limit: 60)
+        return serverName.isEmpty ? target.displayName : serverName
+    }
 
     public var isConnected: Bool { state == .connected }
+
+    /// The session isn't tunnelled and leaves the local network (and no encrypted overlay such
+    /// as Tailscale protects it): worth telling the user. Nearby/Bonjour computers are local.
+    public var isUnencryptedRemote: Bool {
+        if screen.ssh.enabled { return false }
+        if screen.bonjourName != nil && screen.host.isEmpty { return false }
+        #if canImport(Network)
+        if case .nearby = target { return false }
+        #endif
+        return NetworkLocality.needsEncryptionWarning(screen.host)
+    }
 
     /// Displays ordered left-to-right, top-to-bottom.
     public var displays: [RemoteScreen] {
@@ -180,7 +197,8 @@ public final class RemoteSession: Identifiable {
         let stored = credentialStore?.password(for: screen.id)
         let creds = RFBCredentials(username: (username ?? initialCredentials?.username ?? screen.username).nilIfEmpty,
                                    password: password ?? initialCredentials?.password ?? stored)
-        initialCredentials = nil
+        // Link credentials are kept until a connection succeeds, so a detour through host-key
+        // approval or the SSH password prompt doesn't lose them.
         if remember, let password, target.isSaved {
             do { try credentialStore?.setPassword(password, for: screen.id) }
             catch { transferStatus = error.localizedDescription }
@@ -250,6 +268,7 @@ public final class RemoteSession: Identifiable {
             self.tunnel = tunnel
             self.info = info
             lastCredentials = creds
+            initialCredentials = nil
             framebufferBounds = RFBRect(x: 0, y: 0, width: info.width, height: info.height)
             inferPlatform(from: info)
             startPipelines(client: client, generation: gen)
@@ -273,6 +292,13 @@ public final class RemoteSession: Identifiable {
             guard gen == generation else { return false }
             switch error {
             case .unknownHostKey(let prompt): state = .needsHostKeyApproval(prompt)
+            case .unsupportedPlatform:
+                state = .disconnected("“\(target.displayName)” is set to connect through an SSH tunnel, which only Farsight for Mac can do. Edit the computer and turn off SSH to connect directly, ideally over a VPN.")
+            case .exited(let m) where m.contains("Permission denied") && !screen.ssh.usePassword && !target.isSaved:
+                // An unsaved ssh:// target without a password: the server may only accept
+                // passwords, so ask instead of dead-ending on "Permission denied".
+                self.screen.ssh.usePassword = true
+                state = .needsSSHPassword(message: nil)
             case .exited(let m) where m.contains("Permission denied") && screen.ssh.usePassword:
                 let hadPassword = sshPassword != nil || credentialStore?.sshPassword(for: screen.id) != nil
                 sshPassword = nil
@@ -296,13 +322,8 @@ public final class RemoteSession: Identifiable {
     /// bidi characters, and attribute it so it can't pose as Farsight's own instructions.
     nonisolated static func signInFailureMessage(serverReason: String?, name: String) -> String {
         let base = "The password or account name wasn't accepted."
-        guard let raw = serverReason else { return base }
-        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.filter { u in
-            !CharacterSet.controlCharacters.contains(u) && !(0x202A...0x202E).contains(u.value)
-                && !(0x2066...0x2069).contains(u.value) && u.value != 0x200E && u.value != 0x200F
-        })).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return base }
-        let short = cleaned.count > 120 ? String(cleaned.prefix(120)) + "…" : cleaned
+        let short = ServerText.sanitize(serverReason ?? "", limit: 120)
+        guard !short.isEmpty else { return base }
         return "\(base) Message from \(name): “\(short)”"
     }
 
@@ -426,6 +447,8 @@ public final class RemoteSession: Identifiable {
             let old = detach()
             Task { await Self.shutDown(old) }
             if wasConnected && !userDisconnected, let creds = lastCredentials {
+                // Leave .connected now: the UI must not show a live screen that drops input.
+                state = .connecting("Connection lost. Reconnecting…")
                 scheduleReconnect(credentials: creds, reason: error)
             } else if wasConnected {
                 state = .disconnected(error.map { ConnectionErrorCopy.describe($0, name: target.displayName) })
@@ -579,6 +602,10 @@ public final class RemoteSession: Identifiable {
             transferStatus = "File transfer needs an SSH connection. Turn it on in this computer's settings."
             return
         }
+        if screen.ssh.usePassword && screen.ssh.keyName == nil {
+            transferStatus = "File transfer needs an SSH key or ssh-agent. This computer signs in to SSH with a password, which uploads can't use yet."
+            return
+        }
         let names = files.map(\.lastPathComponent).joined(separator: ", ")
         transferStatus = "Uploading \(names)…"
         let job = SCPUpload(ssh: screen.ssh, fallbackHost: screen.host, fallbackUsername: screen.username)
@@ -604,6 +631,7 @@ public final class RemoteSession: Identifiable {
             try? await Task.sleep(for: .milliseconds(250))
         }
         generation += 1
+        sshPassword = nil
         await Self.shutDown(detach())
         state = .disconnected(nil)
     }
@@ -611,6 +639,7 @@ public final class RemoteSession: Identifiable {
     /// Synchronous teardown for app termination: stops the SSH process immediately.
     public func terminate() {
         userDisconnected = true
+        sshPassword = nil
         generation += 1
         reconnectTask?.cancel()
         let old = detach()
@@ -703,9 +732,28 @@ public enum ConnectionErrorCopy {
             return "\(name) asked for a sign-in method Farsight doesn't support."
         case .protocolViolation(let m):
             return "\(name) sent data Farsight couldn't understand, so the session was closed for safety. (\(m))"
+        case .serverRefused(let reason):
+            // Server text: sanitized, shortened and attributed, never shown as Farsight's own.
+            let r = ServerText.sanitize(reason, limit: 120)
+            return r.isEmpty ? "\(name) refused the connection." : "\(name) refused the connection. Message from \(name): “\(r)”"
         default:
             return rfb.localizedDescription
         }
+    }
+}
+
+/// Cleans text that came from a server before it is shown anywhere.
+public enum ServerText {
+    /// Strips control and bidi-override characters, collapses whitespace, and truncates.
+    public static func sanitize(_ raw: String, limit: Int) -> String {
+        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.map { u -> Unicode.Scalar in
+            CharacterSet.newlines.contains(u) || u == "\t" ? " " : u
+        }.filter { u in
+            !CharacterSet.controlCharacters.contains(u) && !(0x202A...0x202E).contains(u.value)
+                && !(0x2066...0x2069).contains(u.value) && u.value != 0x200E && u.value != 0x200F
+                && u.value != 0x061C
+        })).split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+        return cleaned.count > limit ? String(cleaned.prefix(limit)) + "…" : cleaned
     }
 }
 

@@ -1,8 +1,8 @@
-# Farsight VNC
+# Farsight
 
-**See and control your computers from anywhere.** Farsight is an open-source VNC / Screen Sharing client for Mac, iPhone, iPad and Apple Vision Pro, written in pure Swift.
+**See and control your computers from anywhere.** Farsight is an open-source VNC / Screen Sharing client for Mac, iPhone, iPad and Apple Vision Pro, written in pure Swift. (The repository and bundle identifiers use the name *FarsightVNC*.)
 
-<p align="center"><img src="docs/images/icon-1024.png" width="160" alt="Farsight app icon: a horizon with a rising sun"></p>
+<p align="center"><img src="docs/images/icon-1024.png" width="160" alt="Farsight app icon: a screen rising over a glowing horizon"></p>
 
 Farsight aims for the polish people expect from native Apple-platform remote-desktop apps: a library of your computers, automatic discovery, Mac-account sign-in, touch and trackpad cursor modes, a shared clipboard, multi-display selection and SSH tunneling. Every byte of the protocol stack is open and auditable.
 
@@ -103,6 +103,6 @@ Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) fi
 
 ## License
 
-Farsight VNC is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License v3.0 or later**. See [LICENSE](LICENSE).
+Farsight is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License v3.0 or later**. See [LICENSE](LICENSE).
 
 Copyright © 2026 Blue Flame Creative Labs and contributors.

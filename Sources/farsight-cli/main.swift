@@ -23,7 +23,8 @@ USAGE:
   farsight version
 
 URLs: vnc://[user@]host[:port]  ·  ssh://[user@]sshhost[:port]?vnc-port=5900
-Passwords are read from $FARSIGHT_PASSWORD, or prompted for (never pass them on the command line).
+Passwords are read from $FARSIGHT_PASSWORD (VNC) and $FARSIGHT_SSH_PASSWORD (SSH), or prompted
+for (never pass them on the command line).
 """
 
 /// Every ssh the CLI starts, so no exit path (errors, Ctrl-C) leaves one running.
@@ -36,7 +37,8 @@ final class TunnelRegistry: @unchecked Sendable {
 let tunnels = TunnelRegistry()
 
 func fail(_ message: String) -> Never {
-    FileHandle.standardError.write(Data("farsight: \(message)\n".utf8))
+    // Error text can carry server-supplied bytes (refusal or auth-failure reasons).
+    FileHandle.standardError.write(Data("farsight: \(sanitized(message))\n".utf8))
     tunnels.stopAll()
     exit(1)
 }
@@ -58,7 +60,8 @@ func sanitized(_ s: String) -> String {
 }
 
 func password(for url: ConnectionURL, needed: Bool) -> String? {
-    if let p = url.password {
+    // In ssh:// URLs the password belongs to SSH, never to VNC.
+    if let p = url.password, url.kind != .ssh {
         FileHandle.standardError.write(Data("farsight: warning: passwords in URLs are visible to other users via ps; use $FARSIGHT_PASSWORD instead\n".utf8))
         return p
     }
@@ -90,6 +93,12 @@ func connect(_ arg: String) async throws -> (RFBClient, RFBServerInfo, SSHTunnel
         var o = SSHTunnel.Options(sshHost: url.host, username: url.username ?? "")
         o.sshPort = url.port ?? 22
         o.targetPort = url.vncPort
+        if let p = url.password ?? ProcessInfo.processInfo.environment["FARSIGHT_SSH_PASSWORD"] {
+            if url.password != nil {
+                FileHandle.standardError.write(Data("farsight: warning: passwords in URLs are visible to other users via ps; use $FARSIGHT_SSH_PASSWORD instead\n".utf8))
+            }
+            o.password = p
+        }
         let t = SSHTunnel(options: o)
         tunnels.add(t)
         let socket: String

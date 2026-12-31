@@ -70,8 +70,9 @@ final class RemoteDisplayNSView: NSView {
     override var isFlipped: Bool { true }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        // Hand the close button back before leaving the window.
-        if let closeButton {
+        // Hand the close button back before leaving the window, but only if it is still ours
+        // (another display view may have taken it over in the meantime).
+        if let closeButton, closeButton.target === self {
             closeButton.target = originalCloseTarget
             closeButton.action = originalCloseAction
         }
@@ -82,9 +83,17 @@ final class RemoteDisplayNSView: NSView {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
         // The red close button goes through the same Disconnect confirmation as ⌘W.
-        if let button = window?.standardWindowButton(.closeButton) {
-            originalCloseTarget = button.target
-            originalCloseAction = button.action
+        if let button = window?.standardWindowButton(.closeButton), button.target !== self {
+            // If another display view still holds the button (SwiftUI can insert the new view
+            // before removing the old one), inherit its saved original rather than the view.
+            if let other = button.target as? RemoteDisplayNSView {
+                originalCloseTarget = other.originalCloseTarget
+                originalCloseAction = other.originalCloseAction
+                other.closeButton = nil
+            } else {
+                originalCloseTarget = button.target
+                originalCloseAction = button.action
+            }
             button.target = self
             button.action = #selector(closeButtonPressed(_:))
             closeButton = button
@@ -175,6 +184,7 @@ final class RemoteDisplayNSView: NSView {
     }
 
     override func mouseDown(with e: NSEvent) {
+        releaseChordArmed = false
         window?.makeFirstResponder(self)
         // Control-click acts as right click, like on a Mac.
         primaryBit = e.modifierFlags.contains(.control) ? 4 : 1
@@ -332,6 +342,7 @@ final class RemoteDisplayNSView: NSView {
 
     /// Releases held modifiers, keys and buttons, so the remote never gets a stuck key.
     private func releaseEverything() {
+        releaseChordArmed = false
         let commandKey = session?.screen.effectiveCommandKey ?? .meta
         var keys = [KeySym.shiftL, KeySym.controlL, KeySym.altL, commandKey.leftKeysym]
         keys += pressedKeys.values

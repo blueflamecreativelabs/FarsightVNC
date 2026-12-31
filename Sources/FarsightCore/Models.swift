@@ -135,8 +135,13 @@ public struct SSHTunnelSettings: Codable, Sendable, Equatable, Hashable {
         let d = SSHTunnelSettings()
         func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T { ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? fallback }
         // `enabled` is security-relevant: a damaged value must never silently turn the tunnel
-        // off and send the session in the clear, so it fails the whole computer instead.
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        // off and send the session in the clear. Fail closed (tunnel on) and keep the computer:
+        // dropping it would delete it from disk, and from every synced device, on the next save.
+        if c.contains(.enabled) {
+            enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
+        } else {
+            enabled = d.enabled
+        }
         host = v(.host, d.host)
         port = v(.port, d.port)
         username = v(.username, d.username)
@@ -200,12 +205,14 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = SavedScreen(name: "", host: "")
         func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T { ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? fallback }
-        id = v(.id, UUID())
         // A computer needs a name and somewhere to connect; anything else falls back to defaults.
         name = try c.decode(String.self, forKey: .name)
         host = v(.host, d.host)
         port = v(.port, d.port)
         bonjourName = v(.bonjourName, nil as String?)
+        // Hand-written entries may lack an id. Derive a stable one from the address rather than
+        // minting a fresh UUID per decode, which would duplicate the entry on every merge.
+        id = v(.id, nil as UUID?) ?? Self.derivedID(name: name, host: host, port: port, bonjourName: bonjourName)
         if host.isEmpty && bonjourName == nil {
             throw DecodingError.dataCorruptedError(forKey: .host, in: c, debugDescription: "Computer has no address")
         }
@@ -215,8 +222,14 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
         groupID = v(.groupID, nil as UUID?)
         tags = v(.tags, d.tags)
         isFavorite = v(.isFavorite, d.isFavorite)
-        // Strict: falling back to defaults here would turn a computer's SSH tunnel off.
-        ssh = try c.decodeIfPresent(SSHTunnelSettings.self, forKey: .ssh) ?? d.ssh
+        // Falling back to defaults here would turn a computer's SSH tunnel off, so a damaged
+        // block fails closed: tunnel on (connect-time validation then blocks a clear-text fallback).
+        if c.contains(.ssh) {
+            if let decoded = try? c.decode(SSHTunnelSettings.self, forKey: .ssh) { ssh = decoded }
+            else { var closed = d.ssh; closed.enabled = true; ssh = closed }
+        } else {
+            ssh = d.ssh
+        }
         viewOnly = v(.viewOnly, d.viewOnly)
         sharedClipboard = v(.sharedClipboard, d.sharedClipboard)
         cursorMode = v(.cursorMode, d.cursorMode)
@@ -231,6 +244,21 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
         createdAt = v(.createdAt, d.createdAt)
         modifiedAt = v(.modifiedAt, createdAt)
         lastConnectedAt = v(.lastConnectedAt, nil as Date?)
+    }
+
+    static func derivedID(name: String, host: String, port: UInt16, bonjourName: String?) -> UUID {
+        // Two FNV-1a passes with different offsets give 128 stable bits (not cryptographic).
+        let key = Array("\(name)\u{0}\(host)\u{0}\(port)\u{0}\(bonjourName ?? "")".utf8)
+        func fnv(_ seed: UInt64) -> UInt64 {
+            key.reduce(seed) { ($0 ^ UInt64($1)) &* 0x0000_0100_0000_01B3 }
+        }
+        let a = fnv(0xCBF2_9CE4_8422_2325), b = fnv(0x8422_2325_CBF2_9CE4)
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 { bytes[i] = UInt8(truncatingIfNeeded: a >> (8 * i)); bytes[8 + i] = UInt8(truncatingIfNeeded: b >> (8 * i)) }
+        bytes[6] = (bytes[6] & 0x0F) | 0x50 // version 5-style marker
+        bytes[8] = (bytes[8] & 0x3F) | 0x80 // RFC 4122 variant
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
     public var effectiveCommandKey: CommandKeyMapping { commandKey ?? platform.defaultCommandKey }
@@ -267,11 +295,13 @@ public struct RecentConnection: Codable, Sendable, Identifiable, Equatable, Hash
     public var port: UInt16
     public var username: String?
     public var connectedAt: Date
+    /// When true, `host`/`port`/`username` are the SSH side and `vncPort` the VNC server behind it.
     public var viaSSH: Bool = false
+    public var vncPort: UInt16?
 
-    public init(host: String, port: UInt16, username: String?, connectedAt: Date, viaSSH: Bool = false) {
+    public init(host: String, port: UInt16, username: String?, connectedAt: Date, viaSSH: Bool = false, vncPort: UInt16? = nil) {
         self.host = host; self.port = port; self.username = username
-        self.connectedAt = connectedAt; self.viaSSH = viaSSH
+        self.connectedAt = connectedAt; self.viaSSH = viaSSH; self.vncPort = vncPort
     }
 
     public init(from decoder: Decoder) throws {
@@ -282,5 +312,6 @@ public struct RecentConnection: Codable, Sendable, Identifiable, Equatable, Hash
         username = (try? c.decodeIfPresent(String.self, forKey: .username)) ?? nil
         connectedAt = ((try? c.decodeIfPresent(Date.self, forKey: .connectedAt)) ?? nil) ?? Date()
         viaSSH = ((try? c.decodeIfPresent(Bool.self, forKey: .viaSSH)) ?? nil) ?? false
+        vncPort = (try? c.decodeIfPresent(UInt16.self, forKey: .vncPort)) ?? nil
     }
 }

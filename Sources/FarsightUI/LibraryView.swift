@@ -132,34 +132,32 @@ struct LibraryBanners: View {
             switch model.library.issue {
             case .unreadable(let backup):
                 banner("Your library file couldn't be read. Nothing has been overwritten\(backup == nil ? "" : "; a copy was saved next to it"). Changes won't be saved until you start over.",
-                       icon: "exclamationmark.triangle.fill", tint: .orange) {
+                       icon: "exclamationmark.triangle.fill", kind: .warning) {
                     Button("Start Over") { model.library.resetAfterUnreadable() }
                 }
             case .newerVersion:
                 banner("This library was saved by a newer version of Farsight. It's read-only here so nothing is lost; update Farsight to make changes.",
-                       icon: "arrow.up.circle.fill", tint: .blue) { EmptyView() }
+                       icon: "arrow.up.circle.fill", kind: .info) { EmptyView() }
             case .downloading:
-                banner("Downloading your library from iCloud…", icon: "icloud.and.arrow.down", tint: .blue) { ProgressView().controlSize(.small) }
+                banner("Downloading your library from iCloud…", icon: "icloud.and.arrow.down", kind: .info) { ProgressView().controlSize(.small) }
             case nil: EmptyView()
             }
+            if let notice = model.library.recoveryNotice {
+                banner(notice, icon: "doc.badge.clock", kind: .neutral) {
+                    Button("OK") { model.library.dismissRecoveryNotice() }
+                }
+            }
             if let error = model.library.saveError {
-                banner(error, icon: "exclamationmark.triangle.fill", tint: .red) { EmptyView() }
+                banner(error, icon: "exclamationmark.triangle.fill", kind: .danger) { EmptyView() }
             }
             if let notice = model.storageNotice {
-                banner(notice, icon: "icloud.slash", tint: .secondary) { EmptyView() }
+                banner(notice, icon: "icloud.slash", kind: .neutral) { EmptyView() }
             }
         }
     }
 
-    private func banner<A: View>(_ text: String, icon: String, tint: Color, @ViewBuilder action: () -> A) -> some View {
-        HStack(spacing: Space.m) {
-            Image(systemName: icon).foregroundStyle(tint)
-            Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            action()
-        }
-        .padding(Space.m)
-        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+    private func banner<A: View>(_ text: String, icon: String, kind: Callout<A>.Kind, @ViewBuilder action: () -> A) -> some View {
+        Callout(kind, icon: icon, text, accessory: action)
         .padding(.horizontal, Space.l)
         .padding(.top, Space.s)
     }
@@ -244,9 +242,17 @@ struct ScreenCard: View {
                     .overlay(RoundedRectangle(cornerRadius: Self.inner, style: .continuous)
                         .strokeBorder(Color.accentColor, lineWidth: isSelected ? 2 : 0))
                 if screen.ssh.enabled {
+                    #if os(macOS)
                     Image(systemName: "lock.shield.fill").font(.caption).foregroundStyle(.white)
                         .padding(Space.xs).background(.black.opacity(0.45), in: Circle()).padding(Space.s)
                         .accessibilityLabel("Secured with SSH")
+                    #else
+                    Label("Needs Mac", systemImage: "lock.shield")
+                        .font(.caption2.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
+                        .background(.black.opacity(0.55), in: Capsule()).padding(Space.s)
+                        .accessibilityLabel("Uses an SSH tunnel, which needs Farsight for Mac")
+                    #endif
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
@@ -371,7 +377,7 @@ struct RecentsList: View {
     }
 
     private func connect(_ r: RecentConnection) {
-        if r.viaSSH, let u = ConnectionURL(string: "ssh://\(r.username.map { "\($0)@" } ?? "")\(r.host):\(r.port)") {
+        if r.viaSSH, let u = ConnectionURL(string: "ssh://\(r.username.map { "\($0)@" } ?? "")\(r.host):\(r.port)\(r.vncPort.map { "?vnc-port=\($0)" } ?? "")") {
             present(model.open(u))
         } else {
             present(model.makeSession(.address(host: r.host, port: r.port)))
@@ -459,6 +465,10 @@ struct LinkConfirmationView: View {
     let present: (RemoteSession) -> Void
 
     var body: some View {
+        ScrollIfNeeded { content }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: Space.l) {
             Label(link.isSaved ? "Connect to “\(link.screen.name)”?" : "Open this connection?", systemImage: "link")
                 .font(.title3.bold())
@@ -479,7 +489,7 @@ struct LinkConfirmationView: View {
                 Label("Farsight won't offer your SSH keys to this server; you'll be asked for a password if it needs one.", systemImage: "key")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if !link.screen.ssh.enabled { UnencryptedNotice() }
+            if !link.screen.ssh.enabled && NetworkLocality.needsEncryptionWarning(link.screen.host) { UnencryptedNotice() }
             if link.url.password != nil && !link.isSaved {
                 Label("The link contains a password. Links can be seen by others; prefer saving the computer instead.", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(Color.warningText)
@@ -491,7 +501,7 @@ struct LinkConfirmationView: View {
                     .keyboardShortcut(.defaultAction)
                 Button("Connect") {
                     dismiss()
-                    if let s = model.confirmPendingLink() { present(s) }
+                    if let s = model.confirmPendingLink(id: link.id) { present(s) }
                 }
                 .buttonStyle(.bordered)
             }
@@ -511,13 +521,22 @@ struct LinkConfirmationView: View {
 /// Explains how to make a Mac (or other computer) reachable.
 struct SetupGuideView: View {
     @Environment(\.dismiss) private var dismiss
+    /// Reaching a computer from elsewhere: SSH on the Mac, a VPN everywhere else.
+    static var awayStep: String {
+        #if os(macOS)
+        "To connect from outside your home or office, also turn on Remote Login and use “Connect through SSH” in Farsight, or use a VPN such as Tailscale."
+        #else
+        "To connect from outside your home or office, use a VPN such as Tailscale or WireGuard on both devices."
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section("On the Mac you want to reach") {
                     step(1, "Open System Settings › General › Sharing.")
                     step(2, "Turn on Screen Sharing. Click ⓘ to choose who may connect.")
-                    step(3, "To connect from outside your home or office, also turn on Remote Login and use “Connect through SSH” in Farsight.")
+                    step(3, Self.awayStep)
                     #if os(macOS)
                     Button("Open Sharing Settings") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {

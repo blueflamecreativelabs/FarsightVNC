@@ -9,17 +9,47 @@ import FarsightRFB
         FileManager.default.temporaryDirectory.appendingPathComponent("farsight-r2-\(UUID().uuidString)/Library.json")
     }
 
-    @Test func corruptSSHEnabledDropsTheComputerInsteadOfDisablingSSH() throws {
-        let json = #"""
+    @Test func corruptSSHFailsClosedAndIsKeptOnDisk() throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"""
         {"version": 2, "screens": [
+          {"name": "Good", "host": "g.local"},
           {"name": "Bad", "host": "b.local", "ssh": {"enabled": "yes"}},
-          {"name": "Port", "host": "p.local", "ssh": {"enabled": true, "port": "twenty-two"}}
+          {"name": "Port", "host": "p.local", "ssh": {"enabled": true, "port": "twenty-two"}},
+          {"name": "Junk", "host": "j.local", "ssh": 7}
         ]}
-        """#
-        let snap = try JSONDecoder().decode(LibrarySnapshot.self, from: Data(json.utf8))
-        #expect(snap.screens.map(\.name) == ["Port"])
-        #expect(snap.screens.first?.ssh.enabled == true)
-        #expect(snap.screens.first?.ssh.port == 22)
+        """#.utf8).write(to: url)
+        let lib = Library(fileURL: url)
+        #expect(lib.screens.count == 4)
+        for name in ["Bad", "Port", "Junk"] {
+            #expect(lib.screens.first { $0.name == name }?.ssh.enabled == true, "\(name) must keep its tunnel on")
+        }
+        lib.toggleFavorite(try #require(lib.screens.first { $0.name == "Good" }).id) // forces a save
+        let reloaded = Library(fileURL: url)
+        #expect(Set(reloaded.screens.map(\.name)) == ["Good", "Bad", "Port", "Junk"])
+        #expect(reloaded.screens.first { $0.name == "Bad" }?.ssh.enabled == true)
+    }
+
+    @Test func unreadableEntriesAreBackedUpBeforeSaving() throws {
+        let url = tempURL()
+        let dir = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"version": 2, "screens": [{"name": "Fine", "host": "f"}, {"name": 42}]}"#.utf8).write(to: url)
+        let lib = Library(fileURL: url)
+        #expect(lib.recoveryNotice != nil)
+        let backups = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("Library.partial-") }
+        #expect(backups.count == 1)
+    }
+
+    @Test func entriesWithoutIDsGetStableIDs() throws {
+        let json = Data(#"{"version": 2, "screens": [{"name": "A", "host": "a.local"}]}"#.utf8)
+        let one = try JSONDecoder().decode(LibrarySnapshot.self, from: json)
+        let two = try JSONDecoder().decode(LibrarySnapshot.self, from: json)
+        #expect(one.screens.first?.id == two.screens.first?.id)
+        #expect(LibrarySnapshot.merge(one, two).screens.count == 1)
     }
 
     @Test func clearRecentsSurvivesMergeWithAnOlderCopy() {
@@ -77,7 +107,8 @@ import FarsightRFB
         #expect(try lib.importJSON(export) == 1)
         let merged = LibrarySnapshot.merge(lib.snapshot, lib.snapshot)
         let imported = try #require(merged.screens.first)
-        #expect(imported.id == s.id)
+        #expect(imported.id != s.id && imported.name == "A") // fresh id: never inherits Keychain secrets
+        #expect(try lib.importJSON(export) == 0) // same name and address: not imported twice
         #expect(imported.ssh.keyName == nil)
         #expect(!imported.sharedClipboard)
     }

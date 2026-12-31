@@ -95,8 +95,13 @@ public final class AppModel {
         sessions[session.id] = session
         switch target {
         case .saved(let s): library.markConnected(s.id)
-        case .adHoc(let s): library.addRecent(host: s.host, port: s.ssh.enabled ? s.ssh.port : s.port,
-                                              username: s.username.isEmpty ? nil : s.username, viaSSH: s.ssh.enabled)
+        case .adHoc(let s):
+            if s.ssh.enabled {
+                library.addRecent(host: s.ssh.host.ifEmptyUse(s.host), port: s.ssh.port,
+                                  username: s.ssh.username.isEmpty ? nil : s.ssh.username, viaSSH: true, vncPort: s.port)
+            } else {
+                library.addRecent(host: s.host, port: s.port, username: s.username.isEmpty ? nil : s.username)
+            }
         default: break
         }
         return session
@@ -123,6 +128,8 @@ public final class AppModel {
 
     /// App termination: stop every session (and its ssh process) synchronously.
     public func terminateAll() {
+        // A deletion still in its Undo window is final now: don't leave its secrets behind.
+        finalizeDeletion()
         for s in sessions.values { s.terminate() }
         sessions.removeAll()
     }
@@ -143,6 +150,8 @@ public final class AppModel {
             alertMessage = "Farsight can't open this link."
             return nil
         }
+        // One confirmation at a time: links that arrive while one is showing are ignored.
+        guard pendingLink == nil else { return nil }
         if let saved = savedMatch(for: parsed) {
             var link = PendingLink(url: parsed, screen: saved)
             link.isSaved = true
@@ -154,8 +163,10 @@ public final class AppModel {
     }
 
     /// The user approved `pendingLink`.
-    public func confirmPendingLink() -> RemoteSession? {
-        guard let link = pendingLink else { return nil }
+    /// Only the link the user actually saw (by id) can be confirmed: a second link arriving just
+    /// before the click must not swap the destination.
+    public func confirmPendingLink(id: UUID) -> RemoteSession? {
+        guard let link = pendingLink, link.id == id else { return nil }
         pendingLink = nil
         if link.isSaved { return makeSession(.saved(link.screen), observe: link.url.observe) }
         let session = makeSession(.adHoc(link.screen), observe: link.url.observe, credentials: link.credentials)
@@ -278,6 +289,10 @@ public final class AppModel {
         do { try WakeOnLAN.wake(mac: screen.wakeOnLANAddress) }
         catch { alertMessage = error.localizedDescription }
     }
+}
+
+extension String {
+    fileprivate func ifEmptyUse(_ fallback: String) -> String { isEmpty ? fallback : self }
 }
 
 extension SavedScreen {

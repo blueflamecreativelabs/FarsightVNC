@@ -65,22 +65,37 @@ private struct HUDBackground<S: InsettableShape>: ViewModifier {
                 if reduceTransparency { shape.fill(Color.solidSurface) } else { shape.fill(.regularMaterial) }
             }
             .overlay {
-                if contrast == .increased { shape.strokeBorder(Color.primary.opacity(0.6), lineWidth: 1) }
+                if contrast == .increased { shape.strokeBorder(Color.contrastStroke, lineWidth: 1) }
             }
     }
 }
 
-/// A gentle opacity pulse for "working" states; still under Reduce Motion.
-struct Pulsing: ViewModifier {
+/// The brand's "working" motion: the mark slowly rises into view and settles, on a loop.
+/// Still under Reduce Motion (callers then show a static progress indicator instead).
+struct Rising: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dim = false
+    @State private var risen = false
     func body(content: Content) -> some View {
         content
-            .opacity(dim && !reduceMotion ? 0.45 : 1)
+            .offset(y: reduceMotion || risen ? 0 : 10)
+            .opacity(reduceMotion || risen ? 1 : 0.35)
+            .mask(Rectangle().padding(.bottom, -2)) // clipped at its own horizon line
             .onAppear {
                 guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) { dim = true }
+                withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: true)) { risen = true }
             }
+    }
+}
+
+/// Shows its content only when it doesn't fit, scrolling instead of clipping (prompts on a
+/// landscape iPhone or at large Dynamic Type sizes).
+struct ScrollIfNeeded<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content }.scrollBounceBehavior(.basedOnSize)
+        }
     }
 }
 
@@ -99,6 +114,14 @@ extension Color {
     /// (system orange/red on white are ~2.2:1 and ~3.6:1).
     static let warningText = adaptive(light: (0xA3, 0x47, 0x00), dark: (0xFF, 0xA9, 0x4D))
     static let dangerText = adaptive(light: (0xB4, 0x1C, 0x1C), dark: (0xFF, 0x6B, 0x6B))
+
+    static var warningFill: Color { warningText.opacity(0.12) }
+    static var dangerFill: Color { dangerText.opacity(0.12) }
+    /// Informational accents on any surface: Zenith reads on dark, Dusk Indigo on light.
+    static let infoText = adaptive(light: (0x2A, 0x2F, 0x6B), dark: (0x7F, 0xD1, 0xFF))
+    static var infoFill: Color { infoText.opacity(0.10) }
+    /// One stroke for Increase Contrast outlines.
+    static let contrastStroke = Color.primary.opacity(0.7)
 
     /// An opaque surface for overlays when Reduce Transparency is on.
     static var solidSurface: Color {
@@ -156,8 +179,62 @@ struct BrandMark: View {
     }()
 }
 
+/// The one style for inline notices: warnings, errors and information, in prompts and banners.
+struct Callout<Accessory: View>: View {
+    enum Kind { case warning, danger, info, neutral }
+    let kind: Kind
+    let icon: String
+    let text: String
+    @ViewBuilder var accessory: Accessory
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    init(_ kind: Kind, icon: String, _ text: String, @ViewBuilder accessory: () -> Accessory = { EmptyView() }) {
+        self.kind = kind; self.icon = icon; self.text = text; self.accessory = accessory()
+    }
+
+    private var tint: Color {
+        switch kind {
+        case .warning: return .warningText
+        case .danger: return .dangerText
+        case .info: return .infoText
+        case .neutral: return .secondary
+        }
+    }
+    private var fill: Color {
+        switch kind {
+        case .warning: return .warningFill
+        case .danger: return .dangerFill
+        case .info: return .infoFill
+        case .neutral: return Color.secondary.opacity(0.10)
+        }
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+            Image(systemName: icon).foregroundStyle(tint).accessibilityHidden(true)
+            Text(text).font(.callout).foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            accessory
+        }
+        .padding(Space.m)
+        .background(fill, in: shape)
+        .overlay { if contrast == .increased { shape.strokeBorder(Color.contrastStroke) } }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// The one overlay style for transient session status (observing, transfers, reconnecting).
 struct HUDCapsule<Content: View>: View {
+    /// Hit size for a capsule's dismiss button: a full touch target on touch screens.
+    static var dismissTarget: CGFloat {
+        #if os(macOS)
+        24
+        #else
+        44
+        #endif
+    }
     @ViewBuilder var content: Content
     var body: some View {
         HStack(spacing: Space.s) { content }
@@ -190,7 +267,7 @@ struct Keycap: View {
                             in: RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
                 .overlay {
                     if contrast == .increased {
-                        RoundedRectangle(cornerRadius: Radius.sm, style: .continuous).strokeBorder(Color.primary.opacity(0.7))
+                        RoundedRectangle(cornerRadius: Radius.sm, style: .continuous).strokeBorder(Color.contrastStroke)
                     }
                 }
                 .overlay(alignment: .bottom) {

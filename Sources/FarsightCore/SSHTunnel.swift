@@ -122,6 +122,9 @@ public final class SSHTunnel: @unchecked Sendable {
     private var process: Process?
     private var directory: URL?
     private let stderrPipe = Pipe()
+    /// The tail of ssh's stderr. Drained continuously: an undrained pipe fills after ~64 KB
+    /// (e.g. repeated "channel open failed") and ssh would block, hanging the tunnel.
+    private var stderrTail = Data()
     #endif
 
     public init(options: Options) { self.options = options }
@@ -130,7 +133,11 @@ public final class SSHTunnel: @unchecked Sendable {
 
     /// The arguments passed to ssh (exposed for tests and diagnostics).
     public func arguments(socketPath: String, keyPath: String?) -> [String] {
-        var args = ["-N", "-T",
+        // For computers the user hasn't saved, ignore ~/.ssh/config entirely: a `Host *` block
+        // could otherwise add identities, certificates, forwards or a ProxyCommand for a host
+        // that only a link named.
+        var args = options.restrictIdentities ? ["-F", "none"] : []
+        args += ["-N", "-T",
                     "-L", "\(socketPath):\(options.targetHost):\(options.targetPort)",
                     "-p", String(options.sshPort),
                     "-o", "ExitOnForwardFailure=yes",
@@ -157,7 +164,8 @@ public final class SSHTunnel: @unchecked Sendable {
     public func start(timeout: TimeInterval = 25) async throws -> String {
         #if os(macOS)
         try SSHValidation.check(host: options.sshHost, username: options.username)
-        try await HostKeys.requireKnown(host: options.sshHost, port: options.sshPort, username: options.username)
+        try await HostKeys.requireKnown(host: options.sshHost, port: options.sshPort, username: options.username,
+                                        ignoreConfig: options.restrictIdentities)
 
         let fm = FileManager.default
         // Keep the path short: sun_path is limited to 104 bytes.
@@ -176,7 +184,7 @@ public final class SSHTunnel: @unchecked Sendable {
         if let key = options.privateKey {
             let url = dir.appendingPathComponent("id")
             guard fm.createFile(atPath: url.path, contents: key, attributes: [.posixPermissions: 0o600]) else {
-                cleanup(); throw SSHTunnelError.launchFailed("Could not stage the private key")
+                cleanup(); throw stagingFailure("Could not stage the private key")
             }
             keyURL = url
         }
@@ -189,7 +197,7 @@ public final class SSHTunnel: @unchecked Sendable {
             let askpass = dir.appendingPathComponent("askpass")
             guard !secret.path.contains("'") else { cleanup(); throw SSHTunnelError.launchFailed("Unsupported temporary directory") }
             guard fm.createFile(atPath: secret.path, contents: Data(password.utf8), attributes: [.posixPermissions: 0o600]) else {
-                cleanup(); throw SSHTunnelError.launchFailed("Could not stage the password")
+                cleanup(); throw stagingFailure("Could not stage the password")
             }
             let script = "#!/bin/sh\nexec /bin/cat '\(secret.path)'\n"
             fm.createFile(atPath: askpass.path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700])
@@ -203,6 +211,15 @@ public final class SSHTunnel: @unchecked Sendable {
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice
         p.standardError = stderrPipe
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let chunk = h.availableData
+            guard let self else { return }
+            if chunk.isEmpty { h.readabilityHandler = nil; return }
+            self.lock.withLock {
+                self.stderrTail.append(chunk)
+                if self.stderrTail.count > 16_384 { self.stderrTail.removeFirst(self.stderrTail.count - 16_384) }
+            }
+        }
         do { try p.run() } catch { cleanup(); throw SSHTunnelError.launchFailed(error.localizedDescription) }
         // Lets the next launch reap this ssh if Farsight crashes before stop().
         StagingOwner.recordChild(p.processIdentifier, in: dir)
@@ -214,7 +231,8 @@ public final class SSHTunnel: @unchecked Sendable {
         while Date() < deadline {
             if Task.isCancelled || lock.withLock({ stopped }) { stop(); throw CancellationError() }
             if !p.isRunning {
-                let err = String(decoding: stderrPipe.fileHandleForReading.availableData, as: UTF8.self)
+                try? await Task.sleep(for: .milliseconds(50)) // let the handler collect the last lines
+                let err = String(decoding: lock.withLock { stderrTail }, as: UTF8.self)
                 cleanup()
                 throw SSHTunnelError.exited(Self.summarize(err))
             }
@@ -233,6 +251,12 @@ public final class SSHTunnel: @unchecked Sendable {
         #else
         throw SSHTunnelError.unsupportedPlatform
         #endif
+    }
+
+    /// A staging write failed: report Cancel as cancellation (stop() removed the directory),
+    /// anything else as a launch failure.
+    private func stagingFailure(_ message: String) -> Error {
+        lock.withLock { stopped } ? CancellationError() : SSHTunnelError.launchFailed(message)
     }
 
     /// Whether the ssh process is still running.
@@ -258,7 +282,12 @@ public final class SSHTunnel: @unchecked Sendable {
         #endif
     }
 
-    deinit { stop() }
+    deinit {
+        #if os(macOS)
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        #endif
+        stop()
+    }
 
     /// Keeps the most useful line of ssh's stderr (it prints banners and warnings too).
     static func summarize(_ stderr: String) -> String {
@@ -287,7 +316,14 @@ public final class SSHTunnel: @unchecked Sendable {
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         guard let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
         for dir in entries where dir.lastPathComponent.hasPrefix(directoryPrefix) {
-            guard let owner = StagingOwner.read(dir) else { continue } // unknown format: leave it
+            guard let owner = StagingOwner.read(dir) else {
+                // No owner record: a crash before it was written, or a build from before
+                // records existed. It may hold a key or password, so remove it once it's
+                // clearly abandoned (a live run writes the record within milliseconds).
+                let modified = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if let modified, Date().timeIntervalSince(modified) > 86_400 { try? fm.removeItem(at: dir) }
+                continue
+            }
             if StagingOwner.isAlive(owner.owner) { continue }
             if let child = owner.child, StagingOwner.isAlive(child),
                StagingOwner.executablePath(of: child.pid) == "/usr/bin/ssh" {
@@ -378,8 +414,8 @@ enum StagingOwner {
 public enum HostKeys {
     #if os(macOS)
     /// Throws `.unknownHostKey` with fingerprints when `host` has no known_hosts entry yet.
-    static func requireKnown(host: String, port: UInt16, username: String) async throws {
-        let resolved = try await resolve(host: host, port: port, username: username)
+    static func requireKnown(host: String, port: UInt16, username: String, ignoreConfig: Bool = false) async throws {
+        let resolved = try await resolve(host: host, port: port, username: username, ignoreConfig: ignoreConfig)
         if try await isKnown(name: resolved.keyName, port: resolved.port, files: resolved.knownHostsFiles) { return }
         var prompt = try await scan(host: resolved.hostname, keyName: resolved.keyName, port: resolved.port)
         prompt.knownHostsFiles = resolved.knownHostsFiles
@@ -390,8 +426,8 @@ public enum HostKeys {
 
     /// Applies `~/.ssh/config` (HostName, Port, HostKeyAlias, UserKnownHostsFile) the way ssh
     /// itself will.
-    static func resolve(host: String, port: UInt16, username: String) async throws -> Resolved {
-        var args = ["-G", "-p", String(port)]
+    static func resolve(host: String, port: UInt16, username: String, ignoreConfig: Bool = false) async throws -> Resolved {
+        var args = (ignoreConfig ? ["-F", "none"] : []) + ["-G", "-p", String(port)]
         if !username.isEmpty { args += ["-l", username] }
         args += ["--", host]
         let r = try await ProcessRunner.run("/usr/bin/ssh", args)
@@ -404,12 +440,23 @@ public enum HostKeys {
             case "hostkeyalias": alias = parts[1]
             case "port": p = UInt16(parts[1]) ?? port
             case "userknownhostsfile":
-                files = parts[1].split(separator: " ").map { expandTilde(String($0)) }
+                // ssh -G prints the list space-separated and unquoted: rejoin tokens that don't
+                // start a new path ("/", "~") so paths containing spaces survive.
+                var joined: [String] = []
+                for token in parts[1].split(separator: " ").map(String.init) {
+                    if let last = joined.last, !(token.hasPrefix("/") || token.hasPrefix("~")) {
+                        joined[joined.count - 1] = last + " " + token
+                    } else { joined.append(token) }
+                }
+                files = joined.map(expandTilde)
             default: break
             }
         }
         guard SSHValidation.isValidHost(hostname) else { throw SSHTunnelError.invalidHost(hostname) }
         if files.isEmpty { files = [defaultKnownHostsFile] }
+        if files.allSatisfy({ $0 == "/dev/null" }) {
+            throw SSHTunnelError.exited("Your ssh configuration sets UserKnownHostsFile to /dev/null, so Farsight can't remember this server's key. Remove that setting for this host.")
+        }
         return (hostname, alias ?? hostname, p, files)
     }
 
