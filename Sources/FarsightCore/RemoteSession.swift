@@ -57,6 +57,16 @@ public enum ConnectionTarget: Sendable, Equatable {
     }
 }
 
+/// What the user asked the clipboard bridge to do.
+public enum ClipboardCommand: Sendable {
+    /// "Send My Clipboard".
+    case send
+    /// "Get Remote Clipboard".
+    case receive
+    /// The user pressed ⌘V in the session: make sure the remote side has the local text first.
+    case willPaste
+}
+
 /// One live remote-desktop connection, observable by SwiftUI.
 @MainActor @Observable
 public final class RemoteSession: Identifiable {
@@ -101,6 +111,9 @@ public final class RemoteSession: Identifiable {
 
     /// Called with text the remote computer copied (only when shared clipboard is on).
     public var onRemoteClipboard: ((String) -> Void)?
+    /// Clipboard actions from menus and the keyboard, handled by the UI's clipboard bridge
+    /// (the pasteboard lives in the UI layer).
+    public var onClipboardCommand: ((ClipboardCommand) -> Void)?
     public var onBell: (() -> Void)?
 
     /// Delays before each reconnect attempt: about a minute in all, long enough to ride out a

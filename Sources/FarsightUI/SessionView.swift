@@ -429,6 +429,11 @@ public struct SessionCommands: Commands {
             Button("Refresh Screen") { session?.refresh() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             Divider()
+            Button("Send My Clipboard") { session?.onClipboardCommand?(.send) }
+                .disabled(session?.isConnected != true || session?.sharedClipboard != true)
+            Button("Get Remote Clipboard") { session?.onClipboardCommand?(.receive) }
+                .disabled(session?.isConnected != true || session?.sharedClipboard != true)
+            Divider()
             Menu("Send Shortcut") {
                 ForEach(RemoteShortcut.defaults(for: session?.screen.platform ?? .mac)) { s in
                     Button(s.title) { session?.send(s) }
