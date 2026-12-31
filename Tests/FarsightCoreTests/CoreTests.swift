@@ -294,8 +294,9 @@ import FarsightRFB
     @Test func memoryCredentialStore() throws {
         let store = MemoryCredentialStore()
         let id = UUID()
-        try store.setPassword("pw", for: id)
-        #expect(store.password(for: id) == "pw")
+        try store.setPassword("pw", for: id, binding: "a")
+        #expect(store.password(for: id, binding: "a") == "pw")
+        #expect(store.password(for: id, binding: "b") == nil)
         try store.setSSHKey(Data([1]), named: "b"); try store.setSSHKey(Data([2]), named: "a")
         #expect(store.sshKeyNames() == ["a", "b"])
     }

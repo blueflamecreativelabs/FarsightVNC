@@ -246,6 +246,30 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
         lastConnectedAt = v(.lastConnectedAt, nil as Date?)
     }
 
+    /// Where this computer's VNC/account password may be sent. Stored with the Keychain item;
+    /// if the library file is changed to send it elsewhere, the saved password isn't used.
+    public var passwordBinding: String {
+        let tunnel = ssh.enabled ? "ssh:\(ssh.host.lowercased()):\(ssh.port):\(ssh.username)" : "direct"
+        return Self.digest("vnc\u{0}\(host.lowercased())\u{0}\(port)\u{0}\(bonjourName ?? "")\u{0}\(authMethod.rawValue)\u{0}\(tunnel)")
+    }
+
+    /// Where this computer's SSH password may be sent.
+    public var sshPasswordBinding: String {
+        let sshHost = ssh.host.isEmpty ? host : ssh.host
+        return Self.digest("ssh\u{0}\(sshHost.lowercased())\u{0}\(ssh.port)\u{0}\(ssh.username)")
+    }
+
+    /// A short, stable hex digest (two FNV-1a passes; not a secret, just an identity check).
+    static func digest(_ text: String) -> String {
+        let bytes = Array(text.utf8)
+        func fnv(_ seed: UInt64) -> UInt64 {
+            var h = seed
+            for b in bytes { h ^= UInt64(b); h = h &* 0x100000001b3 }
+            return h
+        }
+        return String(format: "%016llx%016llx", fnv(0xcbf29ce484222325), fnv(0x84222325cbf29ce4))
+    }
+
     static func derivedID(name: String, host: String, port: UInt16, bonjourName: String?) -> UUID {
         // Two FNV-1a passes with different offsets give 128 stable bits (not cryptographic).
         let key = Array("\(name)\u{0}\(host)\u{0}\(port)\u{0}\(bonjourName ?? "")".utf8)

@@ -359,12 +359,14 @@ final class RemoteDisplayNSView: NSView {
 
     // MARK: File drop (upload over SSH)
 
+    // Drops are always accepted so the session can explain what uploads need, instead of
+    // showing a bare "not allowed" cursor.
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        session?.screen.ssh.enabled == true ? .copy : []
+        session == nil || session?.viewOnly == true ? [] : .copy
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let session, session.screen.ssh.enabled,
+        guard let session, !session.viewOnly,
               let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty else { return false }
         Task { await session.upload(files: urls) }
         return true

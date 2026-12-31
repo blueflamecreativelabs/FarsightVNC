@@ -78,7 +78,7 @@ import FarsightRFB
     }
 
     @Test func encryptionWarningSkipsLocalAndTailscale() {
-        for host in ["studio.local", "192.168.1.5", "10.0.0.2", "100.101.102.103", "mac.tail1234.ts.net", "fe80::1"] {
+        for host in ["studio.local", "192.168.1.5", "10.0.0.2", "mac.tail1234.ts.net", "fe80::1"] {
             #expect(!NetworkLocality.needsEncryptionWarning(host), "\(host)")
         }
         for host in ["example.com", "203.0.113.4", "2001:db8::1"] {

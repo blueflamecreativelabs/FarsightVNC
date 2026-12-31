@@ -20,7 +20,7 @@ public enum SSHTunnelError: Error, LocalizedError, Equatable {
         case .invalidHost(let h): return "“\(h)” is not a valid SSH host name."
         case .invalidUsername(let u): return "“\(u)” is not a valid SSH user name."
         case .launchFailed(let m): return "Could not start ssh: \(m)"
-        case .exited(let m): return "The SSH connection closed: \(m)"
+        case .exited(let m): return "The SSH connection closed. ssh reported: “\(m)”"
         case .timeout: return "Timed out establishing the SSH tunnel."
         case .unknownHostKey(let p): return "The SSH host key for \(p.host) has not been verified yet."
         }
@@ -154,6 +154,7 @@ public final class SSHTunnel: @unchecked Sendable {
         else if options.restrictIdentities {
             args += ["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "IdentityFile=none"]
         }
+        if options.restrictIdentities { args += ["-o", HostKeys.isolatedKnownHostsOption] }
         if !options.username.isEmpty { args += ["-l", options.username] }
         args += ["--", options.sshHost]
         return args
@@ -164,8 +165,8 @@ public final class SSHTunnel: @unchecked Sendable {
     public func start(timeout: TimeInterval = 25) async throws -> String {
         #if os(macOS)
         try SSHValidation.check(host: options.sshHost, username: options.username)
-        try await HostKeys.requireKnown(host: options.sshHost, port: options.sshPort, username: options.username,
-                                        ignoreConfig: options.restrictIdentities)
+        let resolved = try await HostKeys.requireKnown(host: options.sshHost, port: options.sshPort, username: options.username,
+                                                       ignoreConfig: options.restrictIdentities)
 
         let fm = FileManager.default
         // Keep the path short: sun_path is limited to 104 bytes.
@@ -199,7 +200,12 @@ public final class SSHTunnel: @unchecked Sendable {
             guard fm.createFile(atPath: secret.path, contents: Data(password.utf8), attributes: [.posixPermissions: 0o600]) else {
                 cleanup(); throw stagingFailure("Could not stage the password")
             }
-            let script = "#!/bin/sh\nexec /bin/cat '\(secret.path)'\n"
+            // Answer only this server's password prompt ("user@host's password:" or
+            // "(user@host) Password:"), never a ProxyJump host's. Host names and user names are
+            // validated to a safe character set before they get here.
+            let names = Set([options.sshHost, resolved.hostname, resolved.keyName])
+            let patterns = names.flatMap { ["*\"@\($0)'s password\"*", "*\"@\($0))\"*"] }.joined(separator: "|")
+            let script = "#!/bin/sh\ncase \"$1\" in\n\(patterns)) exec /bin/cat '\(secret.path)' ;;\nesac\nexit 1\n"
             fm.createFile(atPath: askpass.path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700])
             extra = ["SSH_ASKPASS": askpass.path, "SSH_ASKPASS_REQUIRE": "force"]
         }
@@ -290,10 +296,19 @@ public final class SSHTunnel: @unchecked Sendable {
     }
 
     /// Keeps the most useful line of ssh's stderr (it prints banners and warnings too).
+    /// The line of ssh's stderr worth showing. stderr also carries server-sent text (banners,
+    /// disconnect reasons), so the result is sanitized and attributed by callers, and the
+    /// "host key changed" alarm is recognised only in ssh's own `@`-framed block.
     static func summarize(_ stderr: String) -> String {
         let lines = stderr.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.hasPrefix("Warning: Permanently added") }
-        if let changed = lines.first(where: { $0.contains("HOST IDENTIFICATION HAS CHANGED") }) { return changed.trimmingCharacters(in: CharacterSet(charactersIn: "@ ")) }
-        return lines.last?.trimmingCharacters(in: .whitespaces) ?? "ssh exited"
+        let line: String
+        if let changed = lines.first(where: { $0.hasPrefix("@") && $0.hasSuffix("@") && $0.contains("HOST IDENTIFICATION HAS CHANGED") }) {
+            line = changed.trimmingCharacters(in: CharacterSet(charactersIn: "@ "))
+        } else {
+            line = lines.last?.trimmingCharacters(in: .whitespaces) ?? "ssh exited"
+        }
+        let clean = ServerText.sanitize(line, limit: 160)
+        return clean.isEmpty ? "ssh exited" : clean
     }
 
     #if os(macOS)
@@ -414,9 +429,10 @@ enum StagingOwner {
 public enum HostKeys {
     #if os(macOS)
     /// Throws `.unknownHostKey` with fingerprints when `host` has no known_hosts entry yet.
-    static func requireKnown(host: String, port: UInt16, username: String, ignoreConfig: Bool = false) async throws {
+    @discardableResult
+    static func requireKnown(host: String, port: UInt16, username: String, ignoreConfig: Bool = false) async throws -> Resolved {
         let resolved = try await resolve(host: host, port: port, username: username, ignoreConfig: ignoreConfig)
-        if try await isKnown(name: resolved.keyName, port: resolved.port, files: resolved.knownHostsFiles) { return }
+        if try await isKnown(name: resolved.keyName, port: resolved.port, files: resolved.knownHostsFiles) { return resolved }
         var prompt = try await scan(host: resolved.hostname, keyName: resolved.keyName, port: resolved.port)
         prompt.knownHostsFiles = resolved.knownHostsFiles
         throw SSHTunnelError.unknownHostKey(prompt)
@@ -427,7 +443,7 @@ public enum HostKeys {
     /// Applies `~/.ssh/config` (HostName, Port, HostKeyAlias, UserKnownHostsFile) the way ssh
     /// itself will.
     static func resolve(host: String, port: UInt16, username: String, ignoreConfig: Bool = false) async throws -> Resolved {
-        var args = (ignoreConfig ? ["-F", "none"] : []) + ["-G", "-p", String(port)]
+        var args = (ignoreConfig ? ["-F", "none", "-o", isolatedKnownHostsOption] : []) + ["-G", "-p", String(port)]
         if !username.isEmpty { args += ["-l", username] }
         args += ["--", host]
         let r = try await ProcessRunner.run("/usr/bin/ssh", args)
@@ -574,3 +590,21 @@ enum ProcessRunner {
     }
 }
 #endif
+
+extension HostKeys {
+    /// Host keys approved for computers opened from links (unsaved, `-F none`) go to a file only
+    /// Farsight reads, so one click on a link never makes ssh, git and other tools trust a key
+    /// system-wide. The user's own known_hosts is still consulted.
+    static var isolatedKnownHostsFile: String {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".ssh/farsight_known_hosts").path
+    }
+
+    static var isolatedKnownHostsOption: String {
+        func q(_ p: String) -> String { p.contains(" ") ? "\"\(p)\"" : p }
+        return "UserKnownHostsFile=\(q(isolatedKnownHostsFile)) \(q(userKnownHostsFile))"
+    }
+
+    static var userKnownHostsFile: String {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".ssh/known_hosts").path
+    }
+}

@@ -41,19 +41,24 @@ struct ScreenEditorView: View {
                             .keyboardType(.URL)
                             #endif
                         if !screen.host.isEmpty && !hostIsValid {
-                            Label("Enter a host name or IP address.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(Color.warningText)
+                            FieldHint("Enter a host name or IP address.")
                         }
                     }
                     Picker("Platform", selection: Binding(get: { screen.platform }, set: { setPlatform($0) })) {
                         ForEach(RemotePlatform.allCases) { Label($0.displayName, systemImage: $0.symbolName).tag($0) }
                     }
-                } header: { Text("Computer") }
+                } header: { Text("Computer") } footer: {
+                    if isNew && screen.host.isEmpty && screen.bonjourName == nil { Text("Enter an address to continue.") }
+                }
 
                 Section {
                     Picker("Sign in with", selection: $screen.authMethod) {
                         ForEach(AuthMethod.allCases) { Text($0.displayName).tag($0) }
                     }
+                    Text(screen.authMethod == .macUser
+                         ? "Use the name and password you log in to that Mac with."
+                         : "Use the separate password set in Screen Sharing's Computer Settings, or on the VNC server.")
+                        .font(.caption).foregroundStyle(.secondary)
                     if screen.authMethod == .macUser {
                         TextField("Account name", text: $screen.username).autocorrectionDisabled().textContentType(.username)
                             #if os(iOS)
@@ -91,8 +96,7 @@ struct ScreenEditorView: View {
                             }
                         }
                         if !sshIsValid {
-                            Label("Check the SSH host and user name.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(Color.warningText)
+                            FieldHint("Check the SSH host and user name.")
                         }
                     }
                 } header: { Text("Secure Connection") } footer: {
@@ -153,14 +157,13 @@ struct ScreenEditorView: View {
                         TextField("Wake-on-LAN address", text: $screen.wakeOnLANAddress, prompt: Text(verbatim: "a4:83:e7:12:34:56"))
                             .autocorrectionDisabled()
                         if !macIsValid {
-                            Label("Enter a MAC address like a4:83:e7:12:34:56.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(Color.warningText)
+                            FieldHint("Enter a MAC address like a4:83:e7:12:34:56.")
                         }
                     }
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle(isNew ? "New Computer" : "Edit Computer")
+            .navigationTitle(isNew ? "Add Computer" : "Edit Computer")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -288,6 +291,7 @@ struct CredentialPrompt: View {
     enum Field { case user, password }
 
     @ScaledMetric(relativeTo: .largeTitle) private var iconSize: CGFloat = 40
+    @State private var seeded = false
 
     var body: some View {
         ScrollIfNeeded { form }
@@ -296,7 +300,7 @@ struct CredentialPrompt: View {
     private var form: some View {
         VStack(spacing: Space.m) {
             Image(systemName: "lock.desktopcomputer").font(.system(size: iconSize)).foregroundStyle(.secondary)
-            Text(title ?? (needsUsername ? "Sign in to \(host)" : "Enter the VNC password for \(host)"))
+            Text(title ?? (needsUsername ? "Enter the name and password of an account on \(host)" : "Enter the VNC password for \(host)"))
                 .font(.headline).multilineTextAlignment(.center)
             if let message { Callout(.danger, icon: "exclamationmark.triangle.fill", message) }
             if unencrypted { UnencryptedNotice() }
@@ -311,11 +315,15 @@ struct CredentialPrompt: View {
             HStack {
                 Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
                 Button("Connect", action: go).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(password.isEmpty)
             }
         }
         .padding(Space.xl)
-        .frame(maxWidth: 380)
+        .frame(maxWidth: Size.promptMax)
         .onAppear {
+            // ScrollIfNeeded can re-create this form (rotation, Dynamic Type): only seed once.
+            guard !seeded else { return }
+            seeded = true
             username = initialUsername
             field = needsUsername && initialUsername.isEmpty ? .user : .password
         }
@@ -362,15 +370,35 @@ struct HostKeyApprovalView: View {
             }
             .padding(Space.s)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: Radius.sm))
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
             HStack {
                 Spacer()
                 // Return must never trust a key: Cancel is the default, trusting takes a click.
                 Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.defaultAction)
+                    .background(EscapeKey(action: cancel))
                 Button("Trust and Connect", action: approve).buttonStyle(.bordered)
             }
         }
         .padding(Space.xl)
-        .frame(maxWidth: 520)
+        .frame(maxWidth: Size.wideSheetMax)
+    }
+}
+
+/// An inline form hint: one size, colour and symbol for every field-level warning.
+struct FieldHint: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption).foregroundStyle(Color.warningText)
+    }
+}
+
+/// Makes Esc trigger `action` too, for dialogs whose visible Cancel button owns Return.
+struct EscapeKey: View {
+    let action: () -> Void
+    var body: some View {
+        Button("", action: action).keyboardShortcut(.cancelAction)
+            .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true).allowsHitTesting(false)
     }
 }

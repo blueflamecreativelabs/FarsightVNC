@@ -23,11 +23,29 @@ enum Radius {
     static func concentric(inner: CGFloat, padding: CGFloat) -> CGFloat { inner + padding }
 }
 
+/// Type roles beyond the system text styles.
+enum Typo {
+    /// HUD capsules and toasts: one size everywhere, scaling with Dynamic Type.
+    static let hud = Font.footnote.weight(.semibold)
+    /// Titles and body copy on the dark stage (connecting / disconnected).
+    static let stageTitle = Font.title2.weight(.bold)
+    static let stageBody = Font.callout
+}
+
+/// Fixed sizes that aren't spacing.
+enum Size {
+    static let contentMax: CGFloat = 1800
+    static let promptMax: CGFloat = 400
+    static let wideSheetMax: CGFloat = 520
+}
+
 enum Motion {
     static let hover = Animation.easeOut(duration: 0.15)
     static let overlay = Animation.spring(response: 0.3, dampingFraction: 0.85)
     /// Content rising into view (connecting → connected).
-    static let rise = Animation.spring(response: 0.45, dampingFraction: 0.85)
+    static let rise = Animation.spring(response: 0.5, dampingFraction: 1.0)
+    /// One rise of the connecting mark.
+    static let loopRise = Animation.easeOut(duration: 1.1)
     /// With Reduce Motion on, movement becomes a short cross-fade.
     static func resolved(_ animation: Animation, reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: 0.12) : animation
@@ -72,18 +90,122 @@ private struct HUDBackground<S: InsettableShape>: ViewModifier {
 
 /// The brand's "working" motion: the mark slowly rises into view and settles, on a loop.
 /// Still under Reduce Motion (callers then show a static progress indicator instead).
-struct Rising: ViewModifier {
+/// The brand mark drawn as two layers, a screen and a fixed horizon, so the screen can rise
+/// and set behind the horizon instead of the whole glyph bobbing. `rise` 1 is at rest above
+/// the horizon, 0 fully set below it. Monoline: screen and horizon share one stroke weight.
+struct HorizonMark: View {
+    var size: CGFloat = 56
+    var rise: CGFloat = 1
+
+    var body: some View {
+        let w = size * 1.6, h = size
+        let line = max(1.5, size * 0.06)
+        let crest = h * 0.80, sag = h * 0.16
+        ZStack {
+            ScreenOutline(cornerFraction: 0.16)
+                .stroke(style: StrokeStyle(lineWidth: line))
+                .frame(width: w * 0.46, height: h * 0.56)
+                .position(x: w / 2, y: h * 0.18 + h * 0.28 + (1 - rise) * h * 0.72)
+                .mask(AboveHorizon(crest: crest - line * 1.6, sagitta: sag))
+            HorizonArc(crest: crest, sagitta: sag)
+                .stroke(style: StrokeStyle(lineWidth: line, lineCap: .round))
+                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.28),
+                                             .init(color: .black, location: 0.72), .init(color: .clear, location: 1)],
+                                     startPoint: .leading, endPoint: .trailing))
+        }
+        .frame(width: w, height: h)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ScreenOutline: Shape {
+    var cornerFraction: CGFloat
+    func path(in r: CGRect) -> Path {
+        Path(roundedRect: r, cornerRadius: min(r.width, r.height) * cornerFraction, style: .continuous)
+    }
+}
+
+/// A shallow planetary arc: ends at `crest + sagitta`, apex at `crest`.
+private struct HorizonArc: Shape {
+    var crest: CGFloat, sagitta: CGFloat
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let end = crest + sagitta
+        p.move(to: CGPoint(x: r.minX, y: end))
+        p.addQuadCurve(to: CGPoint(x: r.maxX, y: end), control: CGPoint(x: r.midX, y: 2 * crest - end))
+        return p
+    }
+}
+
+/// Everything above the horizon arc (the screen's visible region).
+private struct AboveHorizon: Shape {
+    var crest: CGFloat, sagitta: CGFloat
+    func path(in r: CGRect) -> Path {
+        var p = HorizonArc(crest: crest, sagitta: sagitta).path(in: r)
+        p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// Connecting: the screen rises from behind the horizon, holds, fades, and rises again.
+/// Never sinks on screen. With Reduce Motion it rests at the top (callers add a spinner).
+struct RisingMark: View {
+    var size: CGFloat = 56
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var risen = false
+
+    private enum Phase: CaseIterable { case below, risen, held, faded }
+
+    var body: some View {
+        if reduceMotion {
+            HorizonMark(size: size).foregroundStyle(Color.horizon)
+        } else {
+            PhaseAnimator(Phase.allCases) { phase in
+                ZStack {
+                    HorizonMark(size: size, rise: 0).foregroundStyle(Color.horizon.opacity(0)) // layout
+                    HorizonMark(size: size, rise: phase == .below ? 0.05 : 1)
+                        .foregroundStyle(Color.horizon)
+                        .opacity(phase == .faded ? 0 : 1)
+                }
+            } animation: { phase in
+                switch phase {
+                case .below: .linear(duration: 0.01)
+                case .risen: Motion.loopRise
+                case .held: .linear(duration: 0.5)
+                case .faded: .easeIn(duration: 0.3)
+                }
+            }
+        }
+    }
+}
+
+/// Disconnected: the screen has set a third of the way behind the horizon.
+struct SetMark: View {
+    var size: CGFloat = 56
+    var showsError = false
+    var body: some View {
+        HorizonMark(size: size, rise: 0.62)
+            .foregroundStyle(Color.onStage.opacity(0.55))
+            .overlay(alignment: .top) {
+                if showsError {
+                    Image(systemName: "exclamationmark.circle.fill").font(.title3)
+                        .foregroundStyle(Color.onStage, Color.dangerText)
+                        .offset(x: size * 0.42, y: size * 0.22)   // on the screen's top-right corner
+                        .accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+/// Insertion transition for the remote screen: a short lift with a fade and a slight scale.
+struct RiseIn: ViewModifier {
+    var progress: CGFloat
     func body(content: Content) -> some View {
         content
-            .offset(y: reduceMotion || risen ? 0 : 10)
-            .opacity(reduceMotion || risen ? 1 : 0.35)
-            .mask(Rectangle().padding(.bottom, -2)) // clipped at its own horizon line
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: true)) { risen = true }
-            }
+            .offset(y: (1 - progress) * 32)
+            .scaleEffect(0.98 + 0.02 * progress)
+            .opacity(progress)
     }
 }
 
@@ -106,9 +228,15 @@ extension Color {
     /// Horizon coral, for accents on dark surfaces (the stage, the touch cursor).
     static let horizon = Color(red: 0xFF / 255, green: 0x8A / 255, blue: 0x5B / 255)
     static let zenith = Color(red: 0x7F / 255, green: 0xD1 / 255, blue: 0xFF / 255)
-    /// Favourite star: legible on light and dark cards (systemYellow is ~1.5:1 on white).
-    static let favorite = Color.orange
-    static let online = Color.green
+    /// Favourite star and "online" dot: ≥3:1 non-text contrast on light and dark cards
+    /// (system orange and green on white are ~2.2:1).
+    static let favorite = adaptive(light: (0xB2, 0x5E, 0x00), dark: (0xFF, 0xB3, 0x40))
+    static let online = adaptive(light: (0x1E, 0x7A, 0x34), dark: (0x30, 0xD1, 0x58))
+    /// Text and controls on the dark stage, whatever the system appearance.
+    static let onStage = Color.white
+    static let onStageSecondary = Color.white.opacity(0.8)
+    /// Neutral notices: secondary text on a light grey fill drops below 4.5:1.
+    static let neutralText = adaptive(light: (0x4A, 0x4A, 0x52), dark: (0xC7, 0xC7, 0xCC))
 
     /// Warning and error text that stays ≥4.5:1 on light and dark backgrounds
     /// (system orange/red on white are ~2.2:1 and ~3.6:1).
@@ -197,7 +325,7 @@ struct Callout<Accessory: View>: View {
         case .warning: return .warningText
         case .danger: return .dangerText
         case .info: return .infoText
-        case .neutral: return .secondary
+        case .neutral: return Color.neutralText
         }
     }
     private var fill: Color {
@@ -242,13 +370,32 @@ struct HUDCapsule<Content: View>: View {
         #endif
     }
     @ViewBuilder var content: Content
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .footnote) private var verticalPadding = Space.s - Space.xxs
     var body: some View {
+        let large = typeSize >= .accessibility1
         HStack(spacing: Space.s) { content }
-            .font(.caption.weight(.semibold))
-            .padding(.vertical, 6)
+            .font(Typo.hud)
+            .padding(.vertical, verticalPadding)
             .padding(.horizontal, Space.m)
-            .hudBackground(in: Capsule())
+            // At accessibility sizes text wraps, and a capsule's round ends would clip it.
+            .hudBackground(in: RoundedRectangle(cornerRadius: large ? Radius.lg : 999, style: .continuous))
             .shadow(color: .black.opacity(0.2), radius: 12, y: 2)
+    }
+}
+
+/// The × on a HUD capsule: a full-size hit target that doesn't make the capsule taller.
+struct HUDDismissButton: View {
+    var label: LocalizedStringKey = "Dismiss"
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle().inset(by: -(HUDCapsule<EmptyView>.dismissTarget - 16) / 2))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
     }
 }
 

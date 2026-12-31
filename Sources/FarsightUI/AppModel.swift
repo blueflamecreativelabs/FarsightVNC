@@ -227,10 +227,23 @@ public final class AppModel {
     }
 
     public func save(_ screen: SavedScreen, password: String?, sshPassword: String? = nil) {
+        let previous = library.screen(id: screen.id)
         library.upsert(screen)
         do {
-            if let password { try credentials.setPassword(password.isEmpty ? nil : password, for: screen.id) }
-            if let sshPassword { try credentials.setSSHPassword(sshPassword.isEmpty ? nil : sshPassword, for: screen.id) }
+            if let password {
+                try credentials.setPassword(password.isEmpty ? nil : password, for: screen.id, binding: screen.passwordBinding)
+            } else if let previous, previous.passwordBinding != screen.passwordBinding,
+                      let kept = credentials.password(for: screen.id, binding: previous.passwordBinding) {
+                // The user changed where this computer connects, here in the app: the saved
+                // password follows. (Changes made to the file elsewhere don't move it.)
+                try credentials.setPassword(kept, for: screen.id, binding: screen.passwordBinding)
+            }
+            if let sshPassword {
+                try credentials.setSSHPassword(sshPassword.isEmpty ? nil : sshPassword, for: screen.id, binding: screen.sshPasswordBinding)
+            } else if let previous, previous.sshPasswordBinding != screen.sshPasswordBinding,
+                      let kept = credentials.sshPassword(for: screen.id, binding: previous.sshPasswordBinding) {
+                try credentials.setSSHPassword(kept, for: screen.id, binding: screen.sshPasswordBinding)
+            }
         } catch {
             alertMessage = error.localizedDescription
         }
@@ -278,8 +291,8 @@ public final class AppModel {
     private func finalizeDeletion() {
         deletionTask?.cancel()
         if case .computer(let s) = lastDeletion {
-            try? credentials.setPassword(nil, for: s.id)
-            try? credentials.setSSHPassword(nil, for: s.id)
+            try? credentials.setPassword(nil, for: s.id, binding: "")
+            try? credentials.setSSHPassword(nil, for: s.id, binding: "")
             ThumbnailStore.shared.remove(s.id)
         }
         lastDeletion = nil

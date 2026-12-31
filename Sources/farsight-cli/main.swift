@@ -23,9 +23,24 @@ USAGE:
   farsight version
 
 URLs: vnc://[user@]host[:port]  ·  ssh://[user@]sshhost[:port]?vnc-port=5900
-Passwords are read from $FARSIGHT_PASSWORD (VNC) and $FARSIGHT_SSH_PASSWORD (SSH), or prompted
-for (never pass them on the command line).
+VNC passwords are read from $FARSIGHT_PASSWORD or prompted for. SSH passwords are read only
+from $FARSIGHT_SSH_PASSWORD (there is no SSH prompt; use a key or ssh-agent otherwise).
+Never pass passwords on the command line.
+
+ssh:// connections ignore ~/.ssh/config, ssh-agent and your keys, like links in the app, and
+remember new host keys in ~/.ssh/farsight_known_hosts. Add --use-ssh-config to use your ssh
+configuration, agent and known_hosts as normal.
 """
+
+/// A thread-safe boolean shared with the screenshot watchdog.
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = false
+    var value: Bool {
+        get { lock.withLock { _value } }
+        set { lock.withLock { _value = newValue } }
+    }
+}
 
 /// Every ssh the CLI starts, so no exit path (errors, Ctrl-C) leaves one running.
 final class TunnelRegistry: @unchecked Sendable {
@@ -42,6 +57,11 @@ func fail(_ message: String) -> Never {
     tunnels.stopAll()
     exit(1)
 }
+
+#if os(macOS)
+// Clean up tunnels left by a Farsight app or CLI that was killed.
+SSHTunnel.reapStale()
+#endif
 
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
@@ -93,6 +113,8 @@ func connect(_ arg: String) async throws -> (RFBClient, RFBServerInfo, SSHTunnel
         var o = SSHTunnel.Options(sshHost: url.host, username: url.username ?? "")
         o.sshPort = url.port ?? 22
         o.targetPort = url.vncPort
+        // URLs handed to the CLI may come from anywhere: isolate them unless asked not to.
+        o.restrictIdentities = !CommandLine.arguments.contains("--use-ssh-config")
         if let p = url.password ?? ProcessInfo.processInfo.environment["FARSIGHT_SSH_PASSWORD"] {
             if url.password != nil {
                 FileHandle.standardError.write(Data("farsight: warning: passwords in URLs are visible to other users via ps; use $FARSIGHT_SSH_PASSWORD instead\n".utf8))
@@ -186,24 +208,29 @@ func run() async {
             let start = Date()
             let deadline = start.addingTimeInterval(max(20, wait + 5))
             let waitUntil = start.addingTimeInterval(wait)
-            var gotFull = false
-            // A static screen sends no further updates, so end the stream ourselves when time is up.
+            let gotFull = Flag()
+            // A static screen sends no further updates, so end the stream ourselves once the
+            // first full frame is in and --wait has passed, or at the deadline on slow links.
             let watchdog = Task {
-                try? await Task.sleep(for: .seconds(max(wait, 0) + 0.5))
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    let now = Date()
+                    if (gotFull.value && now >= waitUntil) || now > deadline { break }
+                }
                 await client.disconnect()
             }
             for await event in client.events {
                 if case .frameReady = event, let f = client.frames.take() {
                     frame = f.framebuffer
                     // The first full (non-incremental) update covers the whole screen.
-                    if f.dirty.width >= f.framebuffer.width && f.dirty.height >= f.framebuffer.height { gotFull = true }
+                    if f.dirty.width >= f.framebuffer.width && f.dirty.height >= f.framebuffer.height { gotFull.value = true }
                 }
                 if case .disconnected(let e) = event {
                     if let f = client.frames.take() { frame = f.framebuffer }
                     if let e { fail(e.localizedDescription) }
                     break
                 }
-                if gotFull && Date() >= waitUntil { break }
+                if gotFull.value && Date() >= waitUntil { break }
                 if Date() > deadline { break }
             }
             watchdog.cancel()

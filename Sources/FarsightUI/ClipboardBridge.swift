@@ -28,13 +28,29 @@ final class ClipboardBridge {
     private var changeCount = UIPasteboard.general.changeCount
     #endif
 
+    /// Whether remote text may be written to the pasteboard without asking. On iOS, iPadOS and
+    /// visionOS, "active" only means visible: in Split View, Stage Manager or a visionOS space,
+    /// the user may be typing in another app, so remote text always waits for *Get Clipboard*.
+    private static var autoApplyRemote: Bool {
+        #if os(macOS)
+        true
+        #else
+        false
+        #endif
+    }
+
     func attach(to session: RemoteSession) {
+        detach()
         self.session = session
         session.onRemoteClipboard = { [weak self, weak session] text in
             guard let self, let session else { return }
             guard session.sharedClipboard else { return }
             self.lastRemote = text
-            if self.isActive { self.writeLocal(text); self.hasPendingRemote = false } else { self.hasPendingRemote = true }
+            if self.isActive && Self.autoApplyRemote {
+                self.writeLocal(text); self.hasPendingRemote = false
+            } else {
+                self.hasPendingRemote = true
+            }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
@@ -64,8 +80,15 @@ final class ClipboardBridge {
         #endif
         guard current != changeCount else { return }
         changeCount = current
-        if let text = readLocal(), text != lastRemote { session.sendClipboard(text) }
+        if let text = readLocal(), text != lastRemote {
+            session.sendClipboard(text)
+            // The user's own copy is newer than anything waiting from the remote side.
+            hasPendingRemote = false
+        }
     }
+
+    /// Drops waiting remote text (e.g. sharing was turned off).
+    func discardPending() { hasPendingRemote = false; lastRemote = nil }
 
     /// "Send Clipboard": push the local clipboard now.
     func sendNow() {
