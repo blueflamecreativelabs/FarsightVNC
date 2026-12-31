@@ -1,0 +1,39 @@
+# XcodeGen spec for bundled apps (iPhone, iPad, Vision Pro and a signed Mac app).
+#   brew install xcodegen && xcodegen generate && open FarsightVNC.xcodeproj
+# The engine, core and UI live in the Swift package; these targets are thin app shells.
+name: FarsightVNC
+options:
+  bundleIdPrefix: org.farsightvnc
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+    visionOS: "1.0"
+packages:
+  FarsightVNC:
+    path: .
+targets:
+  Farsight-iOS:
+    type: application
+    supportedDestinations: [iOS, visionOS]
+    sources: [Apps/iOS/FarsightApp.swift]
+    info:
+      path: Apps/iOS/Info.plist
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.farsightvnc.ios
+      PRODUCT_NAME: Farsight
+      TARGETED_DEVICE_FAMILY: "1,2,7"
+    dependencies:
+      - package: FarsightVNC
+        product: FarsightUI
+  Farsight-macOS:
+    type: application
+    platform: macOS
+    sources: [Sources/FarsightMac/main.swift]
+    info:
+      path: Apps/macOS/Info.plist
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.farsightvnc.mac
+      PRODUCT_NAME: FarsightVNC
+    dependencies:
+      - package: FarsightVNC
+        product: FarsightUI
