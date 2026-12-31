@@ -65,7 +65,7 @@ public struct SettingsView: View {
                 Toggle("Ask before disconnecting", isOn: $confirmDisconnect)
                 if SavedPasswordLock.isAvailable {
                     Toggle("Require \(SavedPasswordLock.biometryName ?? "your device password") to use saved passwords",
-                           isOn: Binding(get: { requireBiometrics }, set: setRequireBiometrics))
+                           isOn: Binding(get: { requireBiometrics }, set: { on in setRequireBiometrics(on) }))
                 }
             } header: { Text("Privacy & Sessions") } footer: {
                 Text("Previews are the last screen you saw, kept on this device only. Turning them off deletes them."
