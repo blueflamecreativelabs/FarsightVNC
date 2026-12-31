@@ -68,12 +68,7 @@ import Testing
 
         let client = RFBClient(transport: ScriptedTransport(s.bytes))
         try await client.start()
-        var frames: [Framebuffer] = []
-        for await e in client.events {
-            if case .framebufferUpdated(let fb, _) = e { frames.append(fb) }
-            if frames.count == 2 { break }
-        }
-        let fb = try #require(frames.last)
+        let fb = try #require(await finalFrame(client).frame)
         #expect(fb[0, 0] == 0xFF00_00FF && fb[3, 0] == 0xFF00_00FF)
         #expect(fb[0, 1] == 0xFF00_FF00 && fb[1, 1] == 0xFFFF_0000 && fb[2, 1] == 0xFF00_FF00)
     }
@@ -141,10 +136,10 @@ import Testing
             switch e {
             case .screensChanged(let list): screens = list
             case .framebufferResized(let w, let h): resized = (w == 3840 && h == 1080)
-            case .framebufferUpdated: break
+            case .frameReady: break
             default: continue
             }
-            if case .framebufferUpdated = e { break }
+            if case .frameReady = e { break }
         }
         #expect(resized)
         #expect(screens.map(\.frame.x) == [0, 1920])
@@ -196,17 +191,165 @@ import Testing
     }
 
     @Test func viewOnlyDropsInput() async throws {
-        let transport = ScriptedTransport(ServerScript.greeting(width: 1, height: 1).bytes)
+        // holdOpen keeps the session alive, so `!closed` can't make the sends no-ops by accident.
+        let transport = ScriptedTransport(ServerScript.greeting(width: 1, height: 1).bytes, holdOpen: true)
         var cfg = RFBConfiguration(); cfg.viewOnly = true
         let client = RFBClient(transport: transport, configuration: cfg)
         try await client.start()
+        try await Task.sleep(nanoseconds: 50_000_000) // let the receive loop settle
         let before = await transport.outbound.count
         await client.sendKey(KeySym.returnKey, down: true)
+        await client.tapKey(0x61, modifiers: [KeySym.shiftL])
+        await client.type("hi")
         await client.sendPointer(x: 1, y: 1, buttons: 1)
+        await client.scroll(.down, x: 0, y: 0)
         await client.sendClipboard("x")
-        // Only the automatic incremental FramebufferUpdateRequest may follow, never input.
-        let after = await transport.outbound
-        #expect(!after[before...].contains(4) || after.count == before)
+        #expect(await transport.outbound.count == before)
+        await client.disconnect()
+    }
+
+    /// Control check for the test above: the same calls with input enabled do reach the wire.
+    @Test func inputIsSentWhenNotViewOnly() async throws {
+        let transport = ScriptedTransport(ServerScript.greeting(width: 1, height: 1).bytes, holdOpen: true)
+        let client = RFBClient(transport: transport)
+        try await client.start()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let before = await transport.outbound.count
+        await client.tapKey(0x61, modifiers: [KeySym.shiftL])
+        await client.sendPointer(x: 1, y: 1, buttons: 1)
+        let sent = Array(await transport.outbound[before...])
+        // Shift↓ a↓ a↑ Shift↑ as four contiguous KeyEvents, then one PointerEvent.
+        #expect(sent.count == 4 * 8 + 6)
+        #expect(stride(from: 0, to: 32, by: 8).map { sent[$0] } == [4, 4, 4, 4])
+        #expect(stride(from: 0, to: 32, by: 8).map { sent[$0 + 1] } == [1, 1, 0, 0])
+        #expect(sent[32] == 5)
+        await client.disconnect()
+    }
+
+    /// Scrolling must keep a button that is held *at the time* (e.g. during a drag) and must
+    /// not resurrect one released earlier.
+    @Test func scrollPreservesCurrentButtons() async throws {
+        let transport = ScriptedTransport(ServerScript.greeting(width: 1, height: 1).bytes, holdOpen: true)
+        let client = RFBClient(transport: transport)
+        try await client.start()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await client.sendPointer(x: 0, y: 0, buttons: 1)
+        await client.sendPointer(x: 0, y: 0, buttons: 0)
+        let before = await transport.outbound.count
+        await client.scroll(.down, x: 0, y: 0, steps: 2)
+        let sent = Array(await transport.outbound[before...])
+        #expect(sent.count == 4 * 6)
+        #expect(stride(from: 1, to: 24, by: 6).map { sent[$0] } == [16, 0, 16, 0])
+        await client.disconnect()
+    }
+
+    // MARK: - Hostile-server regressions (each of these used to crash or exhaust memory)
+
+    /// LastRect with an open-ended rectangle count used to overflow `Int` and trap.
+    @Test func lastRectTerminatesOpenEndedUpdate() async throws {
+        var s = ServerScript.greeting(width: 2, height: 1)
+        s.beginUpdate(rects: 0xFFFF)
+        s.rectHeader(0, 0, 1, 1, .raw); s.pixel(red)
+        s.rectHeader(0, 0, 0, 0, .lastRect)
+        s.beginUpdate(rects: 1)
+        s.rectHeader(1, 0, 1, 1, .raw); s.pixel(blue)
+        let client = RFBClient(transport: ScriptedTransport(s.bytes))
+        try await client.start()
+        let result = await finalFrame(client)
+        let fb = try #require(result.frame)
+        #expect(fb[0, 0] == 0xFFFF_0000 && fb[1, 0] == 0xFF00_00FF)
+        #expect(result.error == .closed)
+    }
+
+    /// A rectangle larger than the desktop used to make the inflater allocate ~12 GB.
+    @Test func oversizedRectangleIsRejected() async throws {
+        var s = ServerScript.greeting(width: 4, height: 4)
+        s.beginUpdate(rects: 1)
+        s.rectHeader(0, 0, 65535, 65535, .tight)
+        s.u8(0x00); s.u8(10); s.raw([UInt8](repeating: 0, count: 10))
+        let client = RFBClient(transport: ScriptedTransport(s.bytes))
+        try await client.start()
+        guard case .protocolViolation = await finalFrame(client).error else {
+            Issue.record("expected protocol violation"); return
+        }
+    }
+
+    /// DesktopSize 65535×65535 used to allocate a 17 GB framebuffer.
+    @Test func hugeDesktopSizeIsRejected() async throws {
+        var s = ServerScript.greeting(width: 4, height: 4)
+        s.beginUpdate(rects: 1)
+        s.rectHeader(0, 0, 65535, 65535, .desktopSize)
+        let client = RFBClient(transport: ScriptedTransport(s.bytes))
+        try await client.start()
+        guard case .protocolViolation = await finalFrame(client).error else {
+            Issue.record("expected protocol violation"); return
+        }
+    }
+
+    @Test func hugeServerInitIsRejected() async {
+        let s = ServerScript.greeting(width: 65535, height: 65535)
+        await #expect(throws: RFBError.self) {
+            try await RFBClient(transport: ScriptedTransport(s.bytes)).start()
+        }
+    }
+
+    /// A clipboard "provide" that inflates far past the advertised 10 MB limit is a zip bomb.
+    @Test func clipboardZipBombIsRejected() async throws {
+        let body = [UInt8](repeating: 0, count: 12 << 20)
+        let z = Deflate.compress(body)
+        #expect(z.count < 64 << 10)
+        var s = ServerScript.greeting(width: 1, height: 1)
+        s.u8(3); s.raw([0, 0, 0]); s.s32(-Int32(z.count + 4)); s.u32(1 << 28 | 1); s.raw(z)
+        let client = RFBClient(transport: ScriptedTransport(s.bytes))
+        try await client.start()
+        guard case .protocolViolation = await finalFrame(client).error else {
+            Issue.record("expected protocol violation"); return
+        }
+    }
+
+    /// Oversized plain cut-text is drained and ignored, not buffered.
+    @Test func oversizedCutTextIsIgnored() async throws {
+        var s = ServerScript.greeting(width: 1, height: 1)
+        s.u8(3); s.raw([0, 0, 0]); s.u32(UInt32(RFBLimits.maxClipboardBytes + 1))
+        s.raw([UInt8](repeating: 0x41, count: RFBLimits.maxClipboardBytes + 1))
+        s.u8(2) // Bell afterwards proves the stream stayed in sync
+        let client = RFBClient(transport: ScriptedTransport(s.bytes))
+        try await client.start()
+        var sawClipboard = false, sawBell = false
+        for await e in client.events {
+            if case .clipboard = e { sawClipboard = true }
+            if case .bell = e { sawBell = true }
+            if case .disconnected = e { break }
+        }
+        #expect(!sawClipboard && sawBell)
+    }
+
+    @Test func oversizedCursorIsRejected() async throws {
+        var s = ServerScript.greeting(width: 1, height: 1)
+        s.beginUpdate(rects: 1)
+        s.rectHeader(0, 0, 4096, 4096, .cursor)
+        let client = RFBClient(transport: ScriptedTransport(s.bytes))
+        try await client.start()
+        guard case .protocolViolation = await finalFrame(client).error else {
+            Issue.record("expected protocol violation"); return
+        }
+    }
+
+    /// A slow consumer coalesces frames instead of queueing a framebuffer per update.
+    @Test func framesCoalesceForSlowConsumer() async throws {
+        var s = ServerScript.greeting(width: 4, height: 1)
+        for x in 0..<4 { s.beginUpdate(rects: 1); s.rectHeader(x, 0, 1, 1, .raw); s.pixel(red) }
+        let client = RFBClient(transport: ScriptedTransport(s.bytes))
+        try await client.start()
+        var ready = 0
+        for await e in client.events {
+            if case .frameReady = e { ready += 1 }
+            if case .disconnected = e { break }
+        }
+        let f = try #require(client.frames.take())
+        #expect(ready == 1)
+        #expect(f.dirty == RFBRect(x: 0, y: 0, width: 4, height: 1))
+        #expect((0..<4).allSatisfy { f.framebuffer[$0, 0] == 0xFFFF_0000 })
     }
 
     @Test func keysymMapping() {

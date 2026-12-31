@@ -72,9 +72,29 @@ struct BigUInt: Equatable, Sendable {
         }
     }
 
-    /// `self ^ exponent mod modulus`. `modulus` must be odd.
-    func power(_ exponent: BigUInt, modulus: BigUInt) -> BigUInt {
-        precondition(modulus.limbs.first.map { $0 & 1 == 1 } ?? false, "Montgomery requires an odd modulus")
+    var isOdd: Bool { limbs.first.map { $0 & 1 == 1 } ?? false }
+
+    static func < (a: BigUInt, b: BigUInt) -> Bool { compare(a.limbs, b.limbs) < 0 }
+    static func <= (a: BigUInt, b: BigUInt) -> Bool { compare(a.limbs, b.limbs) <= 0 }
+
+    /// `self - 1`, for `self > 0`.
+    var decremented: BigUInt {
+        var l = limbs
+        var i = 0
+        while i < l.count {
+            if l[i] > 0 { l[i] -= 1; break }
+            l[i] = .max
+            i += 1
+        }
+        return BigUInt(limbs: l)
+    }
+
+    /// `self ^ exponent mod modulus`. Throws unless `modulus` is odd and greater than 1
+    /// (Montgomery multiplication requires it) — the modulus comes from the network.
+    func power(_ exponent: BigUInt, modulus: BigUInt) throws -> BigUInt {
+        guard modulus.isOdd, BigUInt(1) < modulus else {
+            throw RFBError.authenticationFailed("Server sent an invalid Diffie-Hellman modulus")
+        }
         let mont = Montgomery(modulus: modulus.limbs)
         let base = mont.reduce(limbs)
         var result = mont.one

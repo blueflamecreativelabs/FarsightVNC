@@ -48,8 +48,14 @@ public struct Framebuffer: Sendable, Equatable {
         let old = self
         self = Framebuffer(width: width, height: height)
         let w = min(old.width, self.width), h = min(old.height, self.height)
-        for row in 0..<h {
-            for col in 0..<w { self[col, row] = old[col, row] }
+        guard w > 0, h > 0 else { return }
+        let newWidth = self.width
+        pixels.withUnsafeMutableBufferPointer { dst in
+            old.pixels.withUnsafeBufferPointer { src in
+                for row in 0..<h {
+                    (dst.baseAddress! + row * newWidth).update(from: src.baseAddress! + row * old.width, count: w)
+                }
+            }
         }
     }
 
@@ -74,7 +80,7 @@ public struct Framebuffer: Sendable, Equatable {
                 for row in r.y..<r.maxY {
                     let srcBase = (row - rect.y) * rect.width + (r.x - rect.x)
                     let dstBase = row * w + r.x
-                    for i in 0..<r.width { dst[dstBase + i] = s[srcBase + i] }
+                    (dst.baseAddress! + dstBase).update(from: s.baseAddress! + srcBase, count: r.width)
                 }
             }
         }
@@ -103,8 +109,14 @@ public struct Framebuffer: Sendable, Equatable {
     public func cropped(to rect: RFBRect) -> Framebuffer {
         let r = rect.intersection(bounds)
         var out = Framebuffer(width: r.width, height: r.height)
-        for row in 0..<r.height {
-            for col in 0..<r.width { out[col, row] = self[r.x + col, r.y + row] }
+        guard !r.isEmpty else { return out }
+        let w = width
+        out.pixels.withUnsafeMutableBufferPointer { dst in
+            pixels.withUnsafeBufferPointer { src in
+                for row in 0..<r.height {
+                    (dst.baseAddress! + row * r.width).update(from: src.baseAddress! + (r.y + row) * w + r.x, count: r.width)
+                }
+            }
         }
         return out
     }

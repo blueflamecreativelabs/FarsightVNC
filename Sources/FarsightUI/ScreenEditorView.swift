@@ -3,118 +3,184 @@ import SwiftUI
 import FarsightCore
 import FarsightRFB
 
-/// Create or edit a saved screen: Connection, Authentication, SSH, Controls, Quality, Security.
+/// Create or edit a saved computer. Essentials first; everything else under "Advanced".
 struct ScreenEditorView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State var screen: SavedScreen
     @State private var password = ""
     @State private var passwordEdited = false
+    @State private var sshPassword = ""
+    @State private var sshPasswordEdited = false
     @State private var tagText = ""
+    @State private var showAdvanced = false
+    @State private var isNew = true
+
+    private var hostIsValid: Bool {
+        let h = screen.host.trimmingCharacters(in: .whitespaces)
+        return h.isEmpty ? screen.bonjourName != nil : SSHValidation.isValidHost(h)
+    }
+    private var macIsValid: Bool { screen.wakeOnLANAddress.isEmpty || WakeOnLAN.parseMAC(screen.wakeOnLANAddress) != nil }
+    private var sshIsValid: Bool {
+        !screen.ssh.enabled || (SSHValidation.isValidUsername(screen.ssh.username)
+                                && (screen.ssh.host.isEmpty || SSHValidation.isValidHost(screen.ssh.host)))
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Connection") {
-                    TextField("Name", text: $screen.name)
-                    TextField("Host or IP address", text: $screen.host)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        #endif
-                    TextField("Port", value: $screen.port, format: .number.grouping(.never))
-                    Picker("Platform", selection: $screen.platform) {
-                        ForEach(RemotePlatform.allCases) { Text($0.displayName).tag($0) }
-                    }
-                    Picker("Group", selection: $screen.groupID) {
-                        Text("None").tag(UUID?.none)
-                        ForEach(model.library.groups) { Text($0.name).tag(UUID?.some($0.id)) }
-                    }
-                    TextField("Tags (comma separated)", text: $tagText)
-                    Toggle("Favorite", isOn: $screen.isFavorite)
-                }
                 Section {
-                    Picker("Method", selection: $screen.authMethod) {
+                    TextField("Name", text: $screen.name, prompt: Text("Studio Mac"))
+                    if let bonjour = screen.bonjourName, screen.host.isEmpty {
+                        LabeledContent("Address") { Text("\(bonjour) (found nearby)").foregroundStyle(.secondary) }
+                    } else {
+                        TextField("Address", text: $screen.host, prompt: Text(verbatim: "192.168.1.20 or studio.local"))
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            #endif
+                        if !screen.host.isEmpty && !hostIsValid {
+                            Label("Enter a host name or IP address.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    Picker("Platform", selection: Binding(get: { screen.platform }, set: { setPlatform($0) })) {
+                        ForEach(RemotePlatform.allCases) { Label($0.displayName, systemImage: $0.symbolName).tag($0) }
+                    }
+                } header: { Text("Computer") }
+
+                Section {
+                    Picker("Sign in with", selection: $screen.authMethod) {
                         ForEach(AuthMethod.allCases) { Text($0.displayName).tag($0) }
                     }
                     if screen.authMethod == .macUser {
-                        TextField("Username", text: $screen.username).autocorrectionDisabled()
+                        TextField("Account name", text: $screen.username).autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
                     }
                     if screen.authMethod != .none {
-                        SecureField("Password (saved in Keychain)", text: $password)
+                        SecureField("Password", text: $password, prompt: Text("Saved in your Keychain"))
                             .onChange(of: password) { passwordEdited = true }
                     }
-                } header: { Text("Authentication") } footer: {
-                    Text("Leave the password empty to be asked each time you connect.")
+                } header: { Text("Sign In") } footer: {
+                    Text(screen.authMethod == .none
+                         ? "Only use no authentication for computers on a network you trust."
+                         : "Leave the password empty to be asked each time. Farsight only signs in with the method chosen here, so a server can't trick it into a weaker one.")
                 }
+
+                #if os(macOS)
                 Section {
-                    Toggle("Connect through SSH tunnel", isOn: $screen.ssh.enabled)
+                    Toggle("Connect through SSH", isOn: $screen.ssh.enabled)
                     if screen.ssh.enabled {
-                        TextField("SSH host (defaults to the host above)", text: $screen.ssh.host)
+                        TextField("SSH host", text: $screen.ssh.host, prompt: Text("Same as the address above"))
                         TextField("SSH port", value: $screen.ssh.port, format: .number.grouping(.never))
-                        TextField("SSH username", text: $screen.ssh.username)
-                        Picker("Key", selection: $screen.ssh.keyName) {
-                            Text("ssh-agent / default").tag(String?.none)
-                            ForEach(model.credentials.sshKeyNames(), id: \.self) { Text($0).tag(String?.some($0)) }
+                        TextField("SSH user", text: $screen.ssh.username)
+                        Picker("Authenticate with", selection: $screen.ssh.usePassword) {
+                            Text("Key or ssh-agent").tag(false)
+                            Text("Password").tag(true)
+                        }
+                        if screen.ssh.usePassword {
+                            SecureField("SSH password", text: $sshPassword, prompt: Text("Saved in your Keychain"))
+                                .onChange(of: sshPassword) { sshPasswordEdited = true }
+                        } else {
+                            Picker("Key", selection: $screen.ssh.keyName) {
+                                Text("ssh-agent / default").tag(String?.none)
+                                ForEach(model.credentials.sshKeyNames(), id: \.self) { Text($0).tag(String?.some($0)) }
+                            }
+                        }
+                        if !sshIsValid {
+                            Label("Check the SSH host and user name.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange)
                         }
                     }
                 } header: { Text("Secure Connection") } footer: {
-                    Text("Encrypts the session with SSH. On a Mac, enable Remote Login in System Settings › General › Sharing.")
+                    Text("Encrypts the session with SSH, for connecting over the internet. On a Mac, turn on Remote Login in System Settings › General › Sharing. Farsight asks you to confirm a server's identity the first time.")
                 }
-                Section("Controls") {
-                    Picker("Touch cursor mode", selection: $screen.cursorMode) {
-                        Text("Touch").tag(CursorMode.touch)
-                        Text("Trackpad").tag(CursorMode.trackpad)
-                    }
-                    Picker("Command key sends", selection: Binding(get: { screen.effectiveCommandKey }, set: { screen.commandKey = $0 })) {
-                        Text("Meta (Mac servers)").tag(CommandKeyMapping.meta)
-                        Text("Super / Windows key").tag(CommandKeyMapping.superKey)
-                    }
-                    Toggle("Use shared clipboard", isOn: $screen.sharedClipboard)
-                    Toggle("Observe only (no input)", isOn: $screen.viewOnly)
-                    Toggle("Remember last display", isOn: $screen.rememberDisplay)
-                    Toggle("Resize remote desktop to fit window", isOn: $screen.resizeRemoteToFit)
-                }
+                #endif
+
                 Section {
-                    Picker("Reduce quality", selection: $screen.qualityMode) {
-                        ForEach(QualityMode.allCases) { Text($0.displayName).tag($0) }
+                    DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
+                        if screen.bonjourName == nil || !screen.host.isEmpty {
+                            TextField("Port", value: $screen.port, format: .number.grouping(.never))
+                        }
+                        Picker("Group", selection: $screen.groupID) {
+                            Text("None").tag(UUID?.none)
+                            ForEach(model.library.groups) { Text($0.name).tag(UUID?.some($0.id)) }
+                        }
+                        TextField("Tags", text: $tagText, prompt: Text("Comma separated"))
+                        Toggle("Favorite", isOn: $screen.isFavorite)
+
+                        #if os(iOS) || os(visionOS)
+                        Picker("Touch cursor", selection: $screen.cursorMode) {
+                            Text("Touch").tag(CursorMode.touch)
+                            Text("Trackpad").tag(CursorMode.trackpad)
+                        }
+                        #endif
+                        Picker("⌘ key sends", selection: Binding(get: { screen.effectiveCommandKey }, set: { screen.commandKey = $0 })) {
+                            Text("Command (Mac)").tag(CommandKeyMapping.meta)
+                            Text("Windows / Super key").tag(CommandKeyMapping.superKey)
+                        }
+                        Toggle("Share clipboard", isOn: $screen.sharedClipboard)
+                        Toggle("Observe only (no input)", isOn: $screen.viewOnly)
+                        Toggle("Remember last display", isOn: $screen.rememberDisplay)
+                        Toggle("Resize remote desktop to fit window", isOn: $screen.resizeRemoteToFit)
+
+                        Picker("Image quality", selection: $screen.colorQuality) {
+                            Text("Lossless").tag(ColorQuality.lossless)
+                            Text("High").tag(ColorQuality.high)
+                            Text("Balanced").tag(ColorQuality.balanced)
+                            Text("Low (fastest)").tag(ColorQuality.low)
+                        }
+                        Picker("Reduce on slow links", selection: $screen.qualityMode) {
+                            ForEach(QualityMode.allCases) { Text($0.displayName).tag($0) }
+                        }
+
+                        Picker("When disconnecting", selection: $screen.disconnectAction) {
+                            ForEach(DisconnectAction.allCases) { Text($0.displayName).tag($0) }
+                        }
+                        TextField("Wake-on-LAN address", text: $screen.wakeOnLANAddress, prompt: Text(verbatim: "a4:83:e7:12:34:56"))
+                            .autocorrectionDisabled()
+                        if !macIsValid {
+                            Label("Enter a MAC address like a4:83:e7:12:34:56.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
                     }
-                    Picker("Image quality", selection: $screen.colorQuality) {
-                        Text("Lossless").tag(ColorQuality.lossless)
-                        Text("High").tag(ColorQuality.high)
-                        Text("Balanced").tag(ColorQuality.balanced)
-                        Text("Low (fastest)").tag(ColorQuality.low)
-                    }
-                } header: { Text("Quality") } footer: {
-                    Text("Reduced quality uses stronger JPEG and zlib compression to stay responsive on slow links.")
-                }
-                Section("Security & Power") {
-                    Picker("When disconnecting", selection: $screen.disconnectAction) {
-                        ForEach(DisconnectAction.allCases) { Text($0.displayName).tag($0) }
-                    }
-                    TextField("Wake-on-LAN MAC address", text: $screen.wakeOnLANAddress).autocorrectionDisabled()
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle(screen.name.isEmpty ? "New Screen" : screen.name)
+            .navigationTitle(isNew ? "New Computer" : "Edit Computer")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        if screen.name.isEmpty { screen.name = screen.host }
+                        if screen.name.isEmpty { screen.name = screen.host.isEmpty ? (screen.bonjourName ?? "") : screen.host }
+                        screen.host = screen.host.trimmingCharacters(in: .whitespaces)
                         screen.tags = tagText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                        model.save(screen, password: passwordEdited ? password : nil)
+                        model.save(screen, password: passwordEdited ? password : nil,
+                                   sshPassword: sshPasswordEdited ? sshPassword : nil)
                         dismiss()
                     }
-                    .disabled(screen.host.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!hostIsValid || !macIsValid || !sshIsValid)
                 }
             }
-            .onAppear { tagText = screen.tags.joined(separator: ", ") }
+            .onAppear {
+                tagText = screen.tags.joined(separator: ", ")
+                isNew = model.library.screen(id: screen.id) == nil
+            }
         }
         #if os(macOS)
-        .frame(minWidth: 480, minHeight: 560)
+        .frame(minWidth: 480, minHeight: 520)
         #endif
+    }
+
+    /// Changing the platform re-defaults the settings that depend on it.
+    private func setPlatform(_ p: RemotePlatform) {
+        let old = screen.platform
+        screen.platform = p
+        if screen.authMethod == old.defaultAuthMethod { screen.authMethod = p.defaultAuthMethod }
+        if screen.commandKey == old.defaultCommandKey { screen.commandKey = nil }
     }
 }
 
@@ -123,39 +189,63 @@ struct QuickConnectView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
+    @FocusState private var focused: Bool
     let present: (RemoteSession) -> Void
+
+    private var suggestions: [RecentConnection] {
+        let q = address.lowercased()
+        return model.library.recents.filter { q.isEmpty || $0.host.lowercased().contains(q) }.prefix(5).map { $0 }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Address", text: $address, prompt: Text(verbatim: "192.168.1.20 or vnc://host:5901"))
-                    .labelsHidden()
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    #endif
-                    .onSubmit(connect)
-                Text(verbatim: "Accepts host, host:port, vnc://user@host:port or ssh://user@host")
-                    .font(.caption).foregroundStyle(.secondary)
+                Section {
+                    TextField("Address", text: $address, prompt: Text(verbatim: "192.168.1.20 or vnc://host:5901"))
+                        .labelsHidden()
+                        .font(.title3)
+                        .focused($focused)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        #endif
+                        .onSubmit(connect)
+                } footer: {
+                    Text(verbatim: "A host, host:port, vnc://user@host:port or ssh://user@host")
+                }
+                if !suggestions.isEmpty {
+                    Section("Recent") {
+                        ForEach(suggestions) { r in
+                            Button {
+                                address = r.port == 5900 ? r.host : "\(r.host):\(r.port)"
+                                connect()
+                            } label: {
+                                Label(r.port == 5900 ? r.host : "\(r.host):\(r.port)", systemImage: r.viaSSH ? "lock.shield" : "clock")
+                            }
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
-            .navigationTitle("Quick Connect")
+            .navigationTitle("Connect to Address")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Connect", action: connect).disabled(ConnectionURL.parseQuickConnect(address) == nil)
                 }
             }
+            .onAppear { focused = true }
         }
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 180)
+        .frame(minWidth: 520, minHeight: 240)
         #endif
     }
 
     private func connect() {
         guard let parsed = ConnectionURL.parseQuickConnect(address) else { return }
-        let (session, _) = model.open(parsed)
+        // Credentials typed into the URL (vnc://user:pass@host) are used, not discarded.
+        let session = model.open(parsed)
         dismiss()
         present(session)
     }
@@ -163,33 +253,80 @@ struct QuickConnectView: View {
 
 /// Asked for when the server needs credentials we don't have (or rejected the saved ones).
 struct CredentialPrompt: View {
+    let host: String
     let needsUsername: Bool
     let message: String?
     let initialUsername: String
     let canRemember: Bool
+    var title: String? = nil
     let submit: (String?, String, Bool) -> Void
     let cancel: () -> Void
     @State private var username = ""
     @State private var password = ""
     @State private var remember = true
+    @FocusState private var field: Field?
+    enum Field { case user, password }
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Space.m) {
             Image(systemName: "lock.desktopcomputer").font(.system(size: 40)).foregroundStyle(.secondary)
-            Text(needsUsername ? "Sign in to the remote computer" : "Enter the VNC password").font(.headline)
-            if let message { Text(message).font(.callout).foregroundStyle(.red) }
-            if needsUsername { TextField("Username", text: $username).textFieldStyle(.roundedBorder).autocorrectionDisabled() }
-            SecureField("Password", text: $password).textFieldStyle(.roundedBorder).onSubmit(go)
+            Text(title ?? (needsUsername ? "Sign in to \(host)" : "Enter the VNC password for \(host)"))
+                .font(.headline).multilineTextAlignment(.center)
+            if let message {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.red)
+                    .padding(Space.s)
+                    .background(.red.opacity(0.1), in: RoundedRectangle(cornerRadius: Radius.sm))
+            }
+            if needsUsername {
+                TextField("Account name", text: $username).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                    .focused($field, equals: .user).onSubmit { field = .password }
+            }
+            SecureField("Password", text: $password).textFieldStyle(.roundedBorder)
+                .focused($field, equals: .password).onSubmit(go)
             if canRemember { Toggle("Remember in Keychain", isOn: $remember) }
             HStack {
-                Button("Cancel", role: .cancel, action: cancel)
-                Button("Connect", action: go).keyboardShortcut(.defaultAction)
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
+                Button("Connect", action: go).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
             }
         }
-        .padding(24)
-        .frame(maxWidth: 360)
-        .onAppear { username = initialUsername }
+        .padding(Space.xl)
+        .frame(maxWidth: 380)
+        .onAppear {
+            username = initialUsername
+            field = needsUsername && initialUsername.isEmpty ? .user : .password
+        }
     }
 
     private func go() { submit(needsUsername ? username : nil, password, remember && canRemember) }
+}
+
+/// First contact with an SSH server: show its fingerprints before trusting it.
+struct HostKeyApprovalView: View {
+    let prompt: HostKeyPrompt
+    let approve: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            Label("Verify \(prompt.host)", systemImage: "key.viewfinder").font(.headline)
+            Text("Farsight hasn't connected to this SSH server before. Compare the fingerprint with the one shown on the server (run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there) before trusting it.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: Space.xs) {
+                ForEach(prompt.fingerprints, id: \.self) { f in
+                    Text(verbatim: f).font(.caption.monospaced()).textSelection(.enabled)
+                }
+            }
+            .padding(Space.s)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: Radius.sm))
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
+                Button("Trust and Connect", action: approve).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(Space.xl)
+        .frame(maxWidth: 520)
+    }
 }

@@ -75,10 +75,21 @@ import FarsightRFB
         #expect(c.encodings.first == .copyRect && c.encodings[1] == .zrle)
     }
 
-    @Test func unauthenticatedServersAreAccepted() {
+    /// Saved computers pin their auth method; ad-hoc connections accept what the server offers.
+    @Test func securityIsPinnedForSavedComputers() {
         var s = SavedScreen(name: "x", host: "h")
-        s.authMethod = .vncPassword
-        #expect(QualityPolicy.configuration(for: s).allowUnauthenticated)
+        s.authMethod = .macUser
+        #expect(QualityPolicy.configuration(for: s).allowedSecurityTypes == [.appleRemoteDesktop])
+        s.authMethod = .none
+        #expect(QualityPolicy.configuration(for: s).allowedSecurityTypes == [.none])
+        #expect(QualityPolicy.configuration(for: s, pinSecurity: false).allowedSecurityTypes == Set(SecurityType.allCases))
+    }
+
+    @Test func losslessStaysLosslessWhenReducing() {
+        var s = SavedScreen(name: "x", host: "8.8.8.8")
+        s.colorQuality = .lossless
+        s.qualityMode = .always
+        #expect(QualityPolicy.configuration(for: s).jpegQuality == nil)
     }
 }
 
@@ -99,7 +110,8 @@ import FarsightRFB
         lib.addRecent(host: "1.2.3.4", port: 5900, username: nil)
 
         let reloaded = Library(fileURL: url)
-        #expect(reloaded.screens == [s])
+        #expect(reloaded.screens.map(\.id) == [s.id])
+        #expect(reloaded.screens.first?.host == "studio.local")
         #expect(reloaded.groups.map(\.name) == ["Office"])
         #expect(reloaded.recents.first?.host == "1.2.3.4")
         #expect(reloaded.screens(in: group).count == 1)
@@ -229,15 +241,46 @@ import FarsightRFB
         o.sshPort = 2222
         o.targetPort = 5901
         let t = SSHTunnel(options: o)
-        let args = t.arguments(localPort: 55000, keyPath: "/tmp/k")
-        #expect(args.contains("127.0.0.1:55000:127.0.0.1:5901"))
+        let args = t.arguments(socketPath: "/tmp/x/vnc.sock", keyPath: "/tmp/k")
+        #expect(args.contains("/tmp/x/vnc.sock:127.0.0.1:5901"))
         #expect(args.contains("BatchMode=yes"))
-        #expect(args.last == "ops@gw.example.com")
+        #expect(args.contains("StrictHostKeyChecking=yes"))
+        #expect(!args.contains("StrictHostKeyChecking=accept-new"))
+        #expect(args.contains("ForwardAgent=no") && args.contains("PermitLocalCommand=no"))
+        // The destination always follows "--", so it can never be parsed as an option.
+        #expect(Array(args.suffix(2)) == ["--", "gw.example.com"])
         #expect(args.contains("2222"))
         var withPassword = o
         withPassword.password = "pw"
-        #expect(!SSHTunnel(options: withPassword).arguments(localPort: 1, keyPath: nil).contains("BatchMode=yes"))
-        #expect(!SSHTunnel(options: withPassword).arguments(localPort: 1, keyPath: nil).contains("pw"))
+        #expect(!SSHTunnel(options: withPassword).arguments(socketPath: "/s", keyPath: nil).contains("BatchMode=yes"))
+        #expect(!SSHTunnel(options: withPassword).arguments(socketPath: "/s", keyPath: nil).contains("pw"))
+    }
+
+    @Test func sshInputValidation() {
+        #expect(SSHValidation.isValidHost("gw.example.com"))
+        #expect(SSHValidation.isValidHost("fe80::1%en0"))
+        #expect(!SSHValidation.isValidHost("-oProxyCommand=open -a Calculator"))
+        #expect(!SSHValidation.isValidHost("host;rm -rf ~"))
+        #expect(!SSHValidation.isValidHost("a b"))
+        #expect(SSHValidation.isValidUsername("first.last"))
+        #expect(!SSHValidation.isValidUsername("-oX"))
+        #expect(!SSHValidation.isValidUsername("me$(id)"))
+    }
+
+    @Test func scpArgumentsAreHardened() {
+        var ssh = SSHTunnelSettings(); ssh.port = 22
+        let args = SCPUpload(ssh: ssh, fallbackHost: "h.example", fallbackUsername: "u")
+            .arguments(files: [URL(fileURLWithPath: "/tmp/-rf")], keyPath: nil)
+        let dash = try! #require(args.firstIndex(of: "--"))
+        #expect(args[dash + 1] == "/tmp/-rf" && args.last == "u@h.example:Desktop/")
+        #expect(args.contains("StrictHostKeyChecking=yes"))
+    }
+
+    /// Hostile links must not reach the ssh command line.
+    @Test func hostileLinksAreRejected() {
+        #expect(ConnectionURL(string: "ssh://-oProxyCommand=open%20-a%20Calculator") == nil)
+        #expect(ConnectionURL(string: "ssh://-oProxyCommand=x@host") == nil)
+        #expect(ConnectionURL(string: "vnc://host%0Aevil") == nil)
     }
 
     @Test func shortcutResolvesCommandKey() {
@@ -270,4 +313,85 @@ import FarsightRFB
         #expect(img.width == 3 && img.height == 2)
     }
     #endif
+}
+
+@MainActor @Suite struct LibraryDurabilityTests {
+    func tempURL() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("farsight-dur-\(UUID().uuidString)/Library.json")
+    }
+
+    func write(_ text: String, to url: URL) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data(text.utf8).write(to: url)
+    }
+
+    /// A corrupt file must be preserved and never overwritten by the next mutation.
+    @Test func unreadableFileIsBackedUpAndNotOverwritten() throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        write("{ this is not json", to: url)
+        let lib = Library(fileURL: url)
+        guard case .unreadable(let backup) = lib.issue else { Issue.record("expected unreadable"); return }
+        #expect(backup.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+        lib.addRecent(host: "1.2.3.4", port: 5900, username: nil) // what Quick Connect does
+        #expect(try String(contentsOf: url, encoding: .utf8) == "{ this is not json")
+    }
+
+    @Test func newerVersionIsReadOnly() throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        write(#"{"version": 99, "screens": [{"name": "A", "host": "a.local"}]}"#, to: url)
+        let lib = Library(fileURL: url)
+        #expect(lib.issue == .newerVersion(99))
+        #expect(lib.screens.map(\.name) == ["A"])
+        lib.addRecent(host: "x", port: 1, username: nil)
+        #expect(try String(contentsOf: url, encoding: .utf8).contains("\"version\": 99"))
+    }
+
+    /// Unknown enum values (from a newer build) and one broken entry don't lose the rest.
+    @Test func tolerantOfUnknownValuesAndBrokenEntries() {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        write(#"""
+        {"version": 2, "screens": [
+          {"name": "Future", "host": "f.local", "platform": "amiga", "colorQuality": "hdr"},
+          {"name": 42},
+          {"name": "Fine", "host": "fine.local"}
+        ]}
+        """#, to: url)
+        let lib = Library(fileURL: url)
+        #expect(lib.issue == nil)
+        #expect(lib.screens.map(\.name).sorted() == ["Fine", "Future"])
+        #expect(lib.screens.first { $0.name == "Future" }?.platform == .mac)
+    }
+
+    @Test func mergeKeepsNewestEditAndHonoursDeletes() {
+        var a = LibrarySnapshot(), b = LibrarySnapshot()
+        var s = SavedScreen(name: "Old", host: "h"); s.modifiedAt = Date(timeIntervalSince1970: 100)
+        var newer = s; newer.name = "New"; newer.modifiedAt = Date(timeIntervalSince1970: 200)
+        let deleted = SavedScreen(name: "Gone", host: "g")
+        a.screens = [s, deleted]
+        b.screens = [newer]
+        b.tombstones = [deleted.id: Date()]
+        let m = LibrarySnapshot.merge(a, b)
+        #expect(m.screens.map(\.name) == ["New"])
+    }
+
+    @Test func deleteCanBeUndone() {
+        let lib = Library(fileURL: nil)
+        let s = SavedScreen(name: "A", host: "a")
+        lib.upsert(s)
+        let removed = lib.delete(s.id)
+        #expect(lib.screens.isEmpty)
+        lib.restore(removed!)
+        #expect(lib.screens.map(\.id) == [s.id])
+    }
+}
+
+@Suite struct VersionTests {
+    @Test func versionMatchesVersionFile() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let file = try String(contentsOf: root.appendingPathComponent("VERSION"), encoding: .utf8)
+        #expect(file.trimmingCharacters(in: .whitespacesAndNewlines) == FarsightVersion.string)
+    }
 }

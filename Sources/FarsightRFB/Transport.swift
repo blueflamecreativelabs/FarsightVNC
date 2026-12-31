@@ -28,9 +28,36 @@ public final class NetworkTransport: RFBTransport, @unchecked Sendable {
     public init(endpoint: NWEndpoint) {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
+        // Detect a dead peer (sleep, Wi-Fi change, half-open TCP) in ~45 s, not ~10 min.
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 30
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
         connection = NWConnection(to: endpoint, using: NWParameters(tls: nil, tcp: tcp))
+    }
+
+    /// Connects to a Unix-domain socket (the local end of an SSH forward).
+    public init(unixSocketPath path: String) {
+        connection = NWConnection(to: .unix(path: path), using: .tcp)
+    }
+
+    /// A description of a Network.framework error that keeps the cause recognizable.
+    static func describe(_ error: NWError) -> String {
+        switch error {
+        case .posix(let code):
+            switch code {
+            case .ECONNREFUSED: return "Connection refused"
+            case .ETIMEDOUT: return "Connection timed out"
+            case .EHOSTUNREACH, .ENETUNREACH: return "Host unreachable"
+            case .EHOSTDOWN: return "Host is down"
+            case .ECONNRESET: return "Connection reset by the server"
+            default: return error.localizedDescription
+            }
+        case .dns(let code):
+            return code == -65570 ? "Local network access denied by policy" : "Host name not known (DNS error \(code))"
+        default:
+            return error.localizedDescription
+        }
     }
 
     /// Opens the connection, failing after `timeout` seconds.
@@ -42,11 +69,11 @@ public final class NetworkTransport: RFBTransport, @unchecked Sendable {
                 case .ready:
                     if once.take() { cont.resume() }
                 case .failed(let error):
-                    if once.take() { cont.resume(throwing: RFBError.connectionFailed(error.localizedDescription)) }
+                    if once.take() { cont.resume(throwing: RFBError.connectionFailed(Self.describe(error))) }
                 case .waiting(let error):
                     if once.take() {
                         self?.connection.cancel()
-                        cont.resume(throwing: RFBError.connectionFailed(error.localizedDescription))
+                        cont.resume(throwing: RFBError.connectionFailed(Self.describe(error)))
                     }
                 case .cancelled:
                     if once.take() { cont.resume(throwing: RFBError.closed) }
@@ -58,7 +85,7 @@ public final class NetworkTransport: RFBTransport, @unchecked Sendable {
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 if once.take() {
                     self?.connection.cancel()
-                    cont.resume(throwing: RFBError.connectionFailed("Timed out after \(Int(timeout))s"))
+                    cont.resume(throwing: RFBError.connectionFailed("Connection timed out after \(Int(timeout))s"))
                 }
             }
         }
@@ -68,7 +95,7 @@ public final class NetworkTransport: RFBTransport, @unchecked Sendable {
         try await withCheckedThrowingContinuation { cont in
             connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { data, _, isComplete, error in
                 if let error {
-                    cont.resume(throwing: RFBError.connectionFailed(error.localizedDescription))
+                    cont.resume(throwing: RFBError.connectionFailed(Self.describe(error)))
                 } else if let data, !data.isEmpty {
                     cont.resume(returning: data)
                 } else if isComplete {
@@ -84,7 +111,7 @@ public final class NetworkTransport: RFBTransport, @unchecked Sendable {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error {
-                    cont.resume(throwing: RFBError.connectionFailed(error.localizedDescription))
+                    cont.resume(throwing: RFBError.connectionFailed(Self.describe(error)))
                 } else {
                     cont.resume()
                 }

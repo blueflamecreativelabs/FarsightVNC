@@ -8,6 +8,14 @@ options:
     iOS: "17.0"
     macOS: "14.0"
     visionOS: "1.0"
+settings:
+  base:
+    # Single source of truth for the version: the VERSION file (kept in sync by CI).
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    ENABLE_HARDENED_RUNTIME: YES
 packages:
   FarsightVNC:
     path: .
@@ -15,10 +23,11 @@ targets:
   Farsight-iOS:
     type: application
     supportedDestinations: [iOS, visionOS]
-    sources: [Apps/iOS/FarsightApp.swift]
+    sources: [Apps/iOS/FarsightApp.swift, Apps/Shared/Assets.xcassets]
     info:
       path: Apps/iOS/Info.plist
     settings:
+      CODE_SIGN_ENTITLEMENTS: Apps/iOS/Farsight.entitlements
       PRODUCT_BUNDLE_IDENTIFIER: org.farsightvnc.ios
       PRODUCT_NAME: Farsight
       TARGETED_DEVICE_FAMILY: "1,2,7"
@@ -28,10 +37,11 @@ targets:
   Farsight-macOS:
     type: application
     platform: macOS
-    sources: [Sources/FarsightMac/main.swift]
+    sources: [Sources/FarsightMac/main.swift, Apps/Shared/Assets.xcassets]
     info:
       path: Apps/macOS/Info.plist
     settings:
+      CODE_SIGN_ENTITLEMENTS: Apps/macOS/FarsightVNC.entitlements
       PRODUCT_BUNDLE_IDENTIFIER: org.farsightvnc.mac
       PRODUCT_NAME: FarsightVNC
     dependencies:

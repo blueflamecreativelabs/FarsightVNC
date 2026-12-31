@@ -113,7 +113,7 @@ final class RectDecoder: @unchecked Sendable {
 
     private func decodeZRLE(_ r: RFBRect, _ s: ByteStream) async throws {
         let len = Int(try await s.u32())
-        var data = ZRLEReader(bytes: try zrleStream.inflate(try await s.read(len)))
+        var data = ZRLEReader(bytes: try zrleStream.inflate(try await s.read(len), maxOutput: Self.zrleBound(r)))
         var ty = r.y
         while ty < r.maxY {
             let th = min(64, r.maxY - ty)
@@ -126,6 +126,13 @@ final class RectDecoder: @unchecked Sendable {
             }
             ty += 64
         }
+    }
+
+    /// Worst-case inflated size of a ZRLE rectangle: plain RLE with every run of length 1
+    /// costs 4 bytes per pixel, plus a subencoding byte and palette (≤ 127 × 3) per tile.
+    static func zrleBound(_ r: RFBRect) -> Int {
+        let tiles = ((r.width + 63) / 64) * ((r.height + 63) / 64)
+        return r.width * r.height * 4 + tiles * 400 + 64
     }
 
     func decodeZRLETileForTesting(_ tile: RFBRect, _ d: inout ZRLEReader) throws { try decodeZRLETile(tile, &d) }

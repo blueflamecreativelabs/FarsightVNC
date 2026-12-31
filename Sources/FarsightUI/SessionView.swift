@@ -6,94 +6,181 @@ import FarsightRFB
 import UniformTypeIdentifiers
 #endif
 
-/// A live remote desktop: connection progress, credential prompt, the display and its toolbar.
+/// A live remote desktop: connection progress, prompts, the display and its toolbar.
 public struct SessionView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     let session: RemoteSession
-    let initialCredentials: (String?, String?)
     @State private var started = false
-    @State private var clipboard = ClipboardBridge()
+    @State private var clipboard: ClipboardBridge?
     @State private var showStats = false
+    @State private var confirmingDisconnect = false
+    /// macOS: send every shortcut (⌘H, ⌘M, ⌘W…) to the remote computer.
+    @State private var captureKeyboard = false
     @AppStorage(SettingsKey.showShortcutBar) private var showShortcutBar = true
+    @AppStorage(SettingsKey.confirmDisconnect) private var confirmDisconnect = true
 
-    public init(session: RemoteSession, initialCredentials: (String?, String?) = (nil, nil)) {
+    public init(session: RemoteSession) {
         self.session = session
-        self.initialCredentials = initialCredentials
     }
 
     public var body: some View {
         content
             .navigationTitle(session.title)
-            .toolbar { toolbar }
+            .toolbar { if session.isConnected { toolbar } }
             .focusedSceneValue(\.activeSession, session)
             .task {
                 guard !started else { return }
                 started = true
-                clipboard.attach(to: session)
-                await session.connect(username: initialCredentials.0, password: initialCredentials.1)
+                let bridge = ClipboardBridge()
+                bridge.attach(to: session)
+                clipboard = bridge
+                await session.connect()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { session.checkConnection() }
             }
             .onDisappear {
-                clipboard.detach()
+                clipboard?.detach()
+                saveThumbnail()
                 Task { await model.close(session.id) }
             }
+            .confirmationDialog("Disconnect from \(session.title)?", isPresented: $confirmingDisconnect) {
+                Button("Disconnect", role: .destructive) { disconnectNow() }
+            } message: {
+                if session.screen.disconnectAction != .nothing {
+                    Text("The remote computer will \(session.screen.disconnectAction == .lockScreen ? "lock its screen" : "log out").")
+                }
+            }
+            #if os(iOS)
+            .persistentSystemOverlays(session.isConnected ? .hidden : .automatic)
+            .defersSystemGestures(on: session.isConnected ? .all : [])
+            #endif
     }
 
     @ViewBuilder private var content: some View {
         switch session.state {
         case .idle, .connecting:
-            VStack(spacing: 12) {
-                ProgressView()
-                if case .connecting(let m) = session.state { Text(m).foregroundStyle(.secondary) }
+            VStack(spacing: Space.l) {
+                BrandMark(size: 56).foregroundStyle(Color.horizon)
+                    .symbolEffect(.pulse, options: .repeating)
+                if case .connecting(let m) = session.state {
+                    Text(m).font(.callout).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
+                }
+                ProgressView().tint(.white)
+                Button("Cancel") { session.cancel(); dismiss() }
+                    .buttonStyle(.bordered).tint(.white)
+                    .keyboardShortcut(.cancelAction)
             }
+            .padding(Space.xl)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.stage)
         case .needsCredentials(let needsUser, let message):
-            CredentialPrompt(needsUsername: needsUser, message: message, initialUsername: session.screen.username,
-                             canRemember: model.library.screen(id: session.screen.id) != nil,
+            CredentialPrompt(host: session.target.displayName, needsUsername: needsUser, message: message,
+                             initialUsername: session.screen.username, canRemember: session.target.isSaved,
                              submit: { user, pass, remember in
                                  Task { await session.connect(username: user, password: pass, remember: remember) }
                              }, cancel: { dismiss() })
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .needsSSHPassword(let message):
+            CredentialPrompt(host: session.screen.ssh.host.isEmpty ? session.screen.host : session.screen.ssh.host,
+                             needsUsername: false, message: message, initialUsername: "",
+                             canRemember: session.target.isSaved,
+                             title: "Enter the SSH password for \(session.screen.ssh.username.isEmpty ? "" : session.screen.ssh.username + "@")\(session.screen.ssh.host.isEmpty ? session.screen.host : session.screen.ssh.host)",
+                             submit: { _, pass, remember in
+                                 Task { await session.provideSSHPassword(pass, remember: remember) }
+                             }, cancel: { dismiss() })
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .needsHostKeyApproval(let prompt):
+            HostKeyApprovalView(prompt: prompt,
+                                approve: { Task { await session.approveHostKey(prompt) } },
+                                cancel: { dismiss() })
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .disconnected(let message):
             ContentUnavailableView {
-                Label("Disconnected", systemImage: "bolt.horizontal.circle")
+                Label(message == nil ? "Disconnected" : "Couldn't Stay Connected",
+                      systemImage: message == nil ? "sun.horizon" : "exclamationmark.triangle")
             } description: {
-                Text(message ?? "The session ended.")
+                Text(message ?? "You disconnected from \(session.title).")
             } actions: {
                 Button("Reconnect") { Task { await session.connect() } }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                if case .saved(let s) = session.target {
+                    Button("Edit Computer…") { model.edit(model.library.screen(id: s.id) ?? s); dismiss() }
+                }
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         case .connected:
-            ZStack(alignment: .topTrailing) {
-                VStack(spacing: 0) {
-                    RemoteDisplay(session: session)
-                    #if os(iOS) || os(visionOS)
-                    if showShortcutBar { ShortcutBar(session: session) }
-                    #endif
-                }
-                if showStats { StatsOverlay(session: session).padding(8) }
-                if let status = session.transferStatus {
-                    HStack {
-                        Image(systemName: "arrow.up.doc")
-                        Text(status).lineLimit(2)
-                        Button { session.clearTransferStatus() } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
-                    }
-                    .font(.callout).padding(10)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
-                    .padding()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                }
+            VStack(spacing: 0) {
+                RemoteDisplay(session: session, captureKeyboard: $captureKeyboard,
+                              onCloseRequest: { requestDisconnect() })
+                    .accessibilityLabel("Remote screen of \(session.title)")
+                #if os(iOS) || os(visionOS)
+                if showShortcutBar { ShortcutBar(session: session, keyboardShown: $captureKeyboard) }
+                #endif
+            }
+            .overlay(alignment: .top) { statusHUDs }
+            .overlay(alignment: .topTrailing) {
+                if showStats { StatsOverlay(session: session).padding(Space.s) }
+            }
+            .overlay {
                 if session.viewOnly {
-                    Label("Observing", systemImage: "eye").font(.caption.bold()).padding(6)
-                        .background(.thinMaterial, in: Capsule()).padding(8)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    RoundedRectangle(cornerRadius: 0).strokeBorder(Color.zenith.opacity(0.7), lineWidth: 2)
+                        .allowsHitTesting(false)
                 }
             }
-            .background(Color.black)
+            .background(Color.stage)
+            .transition(.opacity.combined(with: .scale(scale: 0.98)))
         }
     }
 
+    /// Transient status, stacked top-centre in one style.
+    @ViewBuilder private var statusHUDs: some View {
+        VStack(spacing: Space.s) {
+            if session.viewOnly {
+                HUDCapsule { Label("Observing: your input isn't sent", systemImage: "eye") }
+            }
+            #if os(macOS)
+            if captureKeyboard {
+                HUDCapsule {
+                    Label("All shortcuts go to \(session.title)", systemImage: "keyboard")
+                    Text("Press ⌃⌥⌘ to release").foregroundStyle(.secondary)
+                }
+            }
+            #endif
+            if let status = session.transferStatus {
+                HUDCapsule {
+                    Image(systemName: "arrow.up.doc")
+                    Text(status).lineLimit(2)
+                    Button { session.clearTransferStatus() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).accessibilityLabel("Dismiss")
+                }
+            }
+        }
+        .padding(.top, Space.s)
+        .animation(Motion.overlay, value: session.viewOnly)
+        .animation(Motion.overlay, value: captureKeyboard)
+    }
+
+    private func requestDisconnect() {
+        if confirmDisconnect { confirmingDisconnect = true } else { disconnectNow() }
+    }
+
+    private func disconnectNow() {
+        saveThumbnail()
+        Task { await session.disconnect(); dismiss() }
+    }
+
+    private func saveThumbnail() {
+        #if canImport(CoreGraphics)
+        if case .saved(let s) = session.target, let image = session.image { ThumbnailStore.shared.store(image, for: s.id) }
+        #endif
+    }
+
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItemGroup {
+        ToolbarItemGroup(placement: .secondaryAction) {
             if session.displays.count > 1 {
                 Menu {
                     Picker("Display", selection: Binding(get: { session.selectedDisplay }, set: { session.selectDisplay($0) })) {
@@ -103,33 +190,55 @@ public struct SessionView: View {
                         }
                     }
                 } label: { Label("Displays", systemImage: "rectangle.on.rectangle") }
+                .help("Choose which remote display to show")
             }
             Menu {
-                Toggle("Use Shared Clipboard", isOn: Binding(get: { session.sharedClipboard }, set: { session.sharedClipboard = $0 }))
-                Button("Send Clipboard") { clipboard.sendNow() }
-                Button("Get Clipboard") { clipboard.receiveNow() }.disabled(clipboard.lastRemote == nil)
+                Toggle("Share Clipboard", isOn: Binding(get: { session.sharedClipboard }, set: { session.sharedClipboard = $0 }))
+                Button("Send My Clipboard") { clipboard?.sendNow() }
+                Button("Copy Remote Clipboard") { clipboard?.receiveNow() }.disabled(clipboard?.lastRemote == nil)
             } label: { Label("Clipboard", systemImage: "doc.on.clipboard") }
+            .help("Clipboard sharing")
             Menu {
                 ForEach(RemoteShortcut.defaults(for: session.screen.platform)) { s in
                     Button(s.title) { session.send(s) }
                 }
-            } label: { Label("Shortcuts", systemImage: "command") }
+                Divider()
+                Picker("⌘ Key Sends", selection: Binding(get: { session.commandKey }, set: { session.commandKey = $0 })) {
+                    Text("Command (Mac)").tag(CommandKeyMapping.meta)
+                    Text("Windows / Super").tag(CommandKeyMapping.superKey)
+                }
+                #if os(macOS)
+                Toggle("Send All Shortcuts to Remote", isOn: $captureKeyboard)
+                #endif
+            } label: { Label("Keyboard", systemImage: "command") }
+            .help("Send shortcuts and choose how ⌘ is sent")
             Menu {
-                Picker("Quality", selection: Binding(get: { session.colorQuality }, set: { session.colorQuality = $0 })) {
+                Picker("Image Quality", selection: Binding(get: { session.colorQuality }, set: { session.colorQuality = $0 })) {
                     Text("Lossless").tag(ColorQuality.lossless)
                     Text("High").tag(ColorQuality.high)
                     Text("Balanced").tag(ColorQuality.balanced)
-                    Text("Low").tag(ColorQuality.low)
+                    Text("Low (fastest)").tag(ColorQuality.low)
                 }
                 Toggle("Show Statistics", isOn: $showStats)
                 Button("Refresh Screen") { session.refresh() }
-            } label: { Label("Quality", systemImage: "dial.medium") }
-            Toggle(isOn: Binding(get: { session.viewOnly }, set: { session.viewOnly = $0 })) {
-                Label("Observe", systemImage: session.viewOnly ? "eye.fill" : "eye")
+            } label: { Label("Quality", systemImage: "gauge.with.dots.needle.67percent") }
+            .help("Image quality and statistics")
+            #if os(iOS) || os(visionOS)
+            Picker("Cursor", selection: Binding(get: { session.cursorMode }, set: { session.cursorMode = $0 })) {
+                Label("Touch", systemImage: "hand.point.up.left").tag(CursorMode.touch)
+                Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(CursorMode.trackpad)
             }
-            Button(role: .destructive) {
-                Task { await session.disconnect(); dismiss() }
-            } label: { Label("Disconnect", systemImage: "xmark.circle") }
+            #endif
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Toggle(isOn: Binding(get: { session.viewOnly }, set: { session.viewOnly = $0 })) {
+                Label(session.viewOnly ? "Observing" : "Observe", systemImage: session.viewOnly ? "eye.fill" : "eye")
+            }
+            .help("Observe mode: watch without sending input (⇧⌘O)")
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button(role: .destructive) { requestDisconnect() } label: { Label("Disconnect", systemImage: "power") }
+                .help("Disconnect")
         }
     }
 }
@@ -137,18 +246,27 @@ public struct SessionView: View {
 struct StatsOverlay: View {
     let session: RemoteSession
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let st = session.statistics
+        Grid(alignment: .leading, horizontalSpacing: Space.s, verticalSpacing: Space.xxs) {
             if let info = session.info {
-                Text("\(info.width)×\(info.height) · RFB \(info.protocolVersion)")
+                row("Desktop", "\(info.width)×\(info.height)")
+                row("Protocol", "RFB \(info.protocolVersion) · \(info.securityType.displayName)")
             }
-            Text("Updates: \(session.statistics.framebufferUpdates)")
-            Text(String(format: "Received: %.1f MB", Double(session.statistics.bytesReceived) / 1_048_576))
-            let top = session.statistics.rectangles.sorted { $0.value > $1.value }.prefix(3)
-            Text(top.map { "\($0.key): \($0.value)" }.joined(separator: " · "))
+            row("Updates", st.framebufferUpdates.formatted())
+            row("Received", Int64(st.bytesReceived).formatted(.byteCount(style: .file)))
+            let top = st.rectangles.sorted { $0.value > $1.value }.prefix(3)
+            if !top.isEmpty { row("Encodings", top.map { "\($0.key)" }.joined(separator: ", ")) }
         }
-        .font(.caption.monospaced())
-        .padding(8)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .padding(Space.s)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        GridRow {
+            Text(k).font(.caption2).foregroundStyle(.secondary)
+            Text(v).font(.caption.monospacedDigit())
+        }
     }
 }
 
@@ -185,6 +303,7 @@ public struct SessionCommands: Commands {
                     Button(s.title) { session?.send(s) }
                 }
             }
+            .disabled(session?.isConnected != true)
         }
     }
 }

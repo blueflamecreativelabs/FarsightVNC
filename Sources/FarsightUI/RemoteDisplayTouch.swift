@@ -7,6 +7,10 @@ import FarsightRFB
 
 struct RemoteDisplay: UIViewRepresentable {
     let session: RemoteSession
+    /// On touch devices: whether the on-screen keyboard is shown. A hardware keyboard always
+    /// works; the software keyboard only appears when the user asks for it.
+    @Binding var captureKeyboard: Bool
+    var onCloseRequest: () -> Void = {}
     @AppStorage(SettingsKey.trackpadSpeed) private var trackpadSpeed = 1.6
 
     func makeUIView(context: Context) -> TouchDisplayView {
@@ -18,6 +22,8 @@ struct RemoteDisplay: UIViewRepresentable {
     func updateUIView(_ v: TouchDisplayView, context: Context) {
         v.session = session
         v.trackpadSpeed = trackpadSpeed
+        v.cursorMode = session.cursorMode
+        v.showsSoftwareKeyboard = captureKeyboard
         v.render(image: session.image, visible: session.visibleRect, frameCount: session.frameCount)
     }
 }
@@ -29,6 +35,20 @@ final class TouchDisplayView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         didSet { if oldValue !== session { resetInterpreter() } }
     }
     var trackpadSpeed: Double = 1.6 { didSet { interpreter.trackpadSpeed = trackpadSpeed } }
+    var cursorMode: CursorMode = .touch {
+        didSet { if oldValue != cursorMode { interpreter.mode = cursorMode; updateCursorLayer() } }
+    }
+    /// The view stays first responder (for hardware keyboards); an empty input view keeps the
+    /// software keyboard away until the user taps the keyboard button.
+    var showsSoftwareKeyboard = false {
+        didSet {
+            guard oldValue != showsSoftwareKeyboard else { return }
+            if !isFirstResponder { becomeFirstResponder() }
+            reloadInputViews()
+        }
+    }
+    private let noKeyboard = UIView(frame: .zero)
+    override var inputView: UIView? { showsSoftwareKeyboard ? nil : noKeyboard }
 
     private let imageLayer = CALayer()
     private let cursorLayer = CALayer()
@@ -40,28 +60,48 @@ final class TouchDisplayView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private var pan = CGPoint.zero
     private var lastPanPoint = CGPoint.zero
     private var hoverButtons: UInt8 = 0
+    private let hotspotLayer = CALayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .black
+        backgroundColor = UIColor(red: 0x0E / 255, green: 0x10 / 255, blue: 0x20 / 255, alpha: 1)
         layer.addSublayer(imageLayer)
         imageLayer.contentsGravity = .resize
         imageLayer.magnificationFilter = .linear
-        cursorLayer.bounds = CGRect(x: 0, y: 0, width: 14, height: 14)
-        cursorLayer.cornerRadius = 7
+        // Trackpad-mode cursor: a 20 pt ring that reads on light and dark content, with a
+        // dot marking the exact hotspot.
+        let horizon = UIColor(red: 1, green: 0x8A / 255, blue: 0x5B / 255, alpha: 1)
+        cursorLayer.bounds = CGRect(x: 0, y: 0, width: 20, height: 20)
+        cursorLayer.cornerRadius = 10
         cursorLayer.borderColor = UIColor.white.cgColor
         cursorLayer.borderWidth = 2
-        cursorLayer.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.5).cgColor
+        cursorLayer.backgroundColor = horizon.withAlphaComponent(0.35).cgColor
+        cursorLayer.shadowColor = UIColor.black.cgColor
+        cursorLayer.shadowOpacity = 0.6
+        cursorLayer.shadowRadius = 1.5
+        cursorLayer.shadowOffset = .zero
+        hotspotLayer.bounds = CGRect(x: 0, y: 0, width: 4, height: 4)
+        hotspotLayer.cornerRadius = 2
+        hotspotLayer.backgroundColor = horizon.cgColor
+        hotspotLayer.position = CGPoint(x: 10, y: 10)
+        cursorLayer.addSublayer(hotspotLayer)
         layer.addSublayer(cursorLayer)
+        isAccessibilityElement = true
+        accessibilityTraits = .allowsDirectInteraction
         isMultipleTouchEnabled = true
         installGestures()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { becomeFirstResponder() } else { releaseEverything() }
+    }
+
     private func resetInterpreter() {
         guard let session else { return }
-        interpreter = GestureInterpreter(mode: session.screen.cursorMode, platform: session.screen.platform,
+        interpreter = GestureInterpreter(mode: session.cursorMode, platform: session.screen.platform,
                                          bounds: RFBRect(x: 0, y: 0, width: max(1, visible.width), height: max(1, visible.height)))
         interpreter.trackpadSpeed = trackpadSpeed
     }
@@ -167,7 +207,9 @@ final class TouchDisplayView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             double.numberOfTapsRequired = 2
             let single = UITapGestureRecognizer(target: self, action: #selector(tap(_:)))
             single.numberOfTouchesRequired = fingers
-            single.require(toFail: double)
+            // One-finger taps click immediately (two quick taps reach the server as a double
+            // click); multi-finger taps wait so a double tap can mean something else.
+            if fingers > 1 { single.require(toFail: double) }
             if fingers == 2 { double.addTarget(self, action: #selector(toggleZoom(_:))) }
             addGestureRecognizer(double)
             addGestureRecognizer(single)
@@ -216,19 +258,17 @@ final class TouchDisplayView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         #endif
     }
 
+    /// Two fingers either pinch or scroll, never both: whichever starts first owns the gesture.
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        (g is UIPinchGestureRecognizer && other is UIPanGestureRecognizer) || (other is UIPinchGestureRecognizer && g is UIPanGestureRecognizer)
+        false
     }
 
     @objc private func tap(_ g: UITapGestureRecognizer) {
-        becomeFirstResponder()
         perform(interpreter.tap(fingers: g.numberOfTouches, at: remote(g.location(in: self))))
     }
 
-    @objc private func doubleTap(_ g: UITapGestureRecognizer) {
-        guard g.numberOfTouchesRequired == 1 else { return }
-        perform(interpreter.tap(fingers: 1, at: remote(g.location(in: self)), count: 2))
-    }
+    /// One-finger double taps are already delivered as two clicks by `tap`.
+    @objc private func doubleTap(_ g: UITapGestureRecognizer) {}
 
     @objc private func toggleZoom(_ g: UITapGestureRecognizer) {
         zoom = zoom > 1 ? 1 : 2
@@ -263,11 +303,24 @@ final class TouchDisplayView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         perform(interpreter.scroll(delta: (Double(t.x), Double(t.y))))
     }
 
+    /// Zooms around the pinch centroid, so the point under the fingers stays put.
     @objc private func pinch(_ g: UIPinchGestureRecognizer) {
+        let c = g.location(in: self)
+        let before = imageLayer.frame
         zoom = min(max(zoom * g.scale, 1), 5)
         g.scale = 1
-        if zoom == 1 { pan = .zero }
+        if zoom == 1 {
+            pan = .zero
+        } else if before.width > 0, before.height > 0 {
+            let u = (c.x - before.minX) / before.width, v = (c.y - before.minY) / before.height
+            let s = fitScale * zoom
+            let size = CGSize(width: imageSize.width * s, height: imageSize.height * s)
+            pan = CGPoint(x: c.x - u * size.width - (bounds.width - size.width) / 2,
+                          y: c.y - v * size.height - (bounds.height - size.height) / 2)
+        }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
         layoutImage()
+        CATransaction.commit()
     }
 
     @objc private func threeSwipe(_ g: UISwipeGestureRecognizer) {
@@ -396,56 +449,81 @@ final class TouchDisplayView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        for (_, k) in pressed { session?.key(k, down: false) }
-        pressed.removeAll()
+        releaseEverything()
         super.pressesCancelled(presses, with: event)
+    }
+
+    /// App switch, window loss or cancelled presses: never leave a key or button stuck down.
+    private func releaseEverything() {
+        let cmd = session?.screen.effectiveCommandKey ?? .meta
+        session?.releaseAll(keys: Array(pressed.values) + [KeySym.shiftL, KeySym.controlL, KeySym.altL, cmd.leftKeysym])
+        pressed.removeAll()
+        hoverButtons = 0
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseEverything()
+        return super.resignFirstResponder()
     }
 }
 
 /// Frequently used keys and remote shortcuts above the software keyboard.
 struct ShortcutBar: View {
     let session: RemoteSession
+    @Binding var keyboardShown: Bool
     @State private var held: Set<UInt32> = []
 
+    private var isMac: Bool { session.screen.platform == .mac }
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                modifier("⇧", KeySym.shiftL)
-                modifier("⌃", KeySym.controlL)
-                modifier("⌥", KeySym.altL)
-                modifier(session.screen.platform == .mac ? "⌘" : "⊞", session.screen.effectiveCommandKey.leftKeysym)
-                Divider().frame(height: 22)
-                key("esc", KeySym.escape)
-                key("⇥", KeySym.tab)
-                key("←", KeySym.left); key("↑", KeySym.up); key("↓", KeySym.down); key("→", KeySym.right)
-                ForEach(1...12, id: \.self) { n in key("F\(n)", KeySym.function(n)) }
-                Divider().frame(height: 22)
-                ForEach(RemoteShortcut.defaults(for: session.screen.platform)) { s in
-                    Button(s.title) { session.send(s) }.buttonStyle(.bordered)
-                }
+        HStack(spacing: Space.s) {
+            Keycap(title: "", accessibilityName: keyboardShown ? "Hide keyboard" : "Show keyboard", isHeld: keyboardShown) {
+                keyboardShown.toggle()
             }
-            .padding(.horizontal).padding(.vertical, 6)
+            .overlay { Image(systemName: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard").allowsHitTesting(false) }
+            Divider().frame(height: 22)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Space.s) {
+                    modifier("⇧", "Shift", KeySym.shiftL)
+                    modifier("⌃", "Control", KeySym.controlL)
+                    modifier(isMac ? "⌥" : "Alt", isMac ? "Option" : "Alt", KeySym.altL)
+                    modifier(isMac ? "⌘" : "Win", isMac ? "Command" : "Windows", session.commandKey.leftKeysym)
+                    Divider().frame(height: 22)
+                    key("esc", "Escape", KeySym.escape)
+                    key("⇥", "Tab", KeySym.tab)
+                    key("←", "Left arrow", KeySym.left); key("↑", "Up arrow", KeySym.up)
+                    key("↓", "Down arrow", KeySym.down); key("→", "Right arrow", KeySym.right)
+                    ForEach(1...12, id: \.self) { n in key("F\(n)", "F\(n)", KeySym.function(n)) }
+                    Divider().frame(height: 22)
+                    ForEach(RemoteShortcut.defaults(for: session.screen.platform)) { s in
+                        Button(s.title) { session.send(s); releaseHeld() }.buttonStyle(.bordered)
+                    }
+                }
+                .padding(.trailing, Space.l)
+            }
         }
+        .padding(.leading, Space.l).padding(.vertical, 6)
         .background(.bar)
     }
 
-    private func modifier(_ title: String, _ sym: UInt32) -> some View {
-        Button(title) {
+    private func modifier(_ title: String, _ name: String, _ sym: UInt32) -> some View {
+        Keycap(title: title, accessibilityName: name, isHeld: held.contains(sym)) {
             if held.contains(sym) { held.remove(sym); session.key(sym, down: false) }
             else { held.insert(sym); session.key(sym, down: true) }
         }
-        .buttonStyle(.bordered)
-        .tint(held.contains(sym) ? .accentColor : nil)
     }
 
-    private func key(_ title: String, _ sym: UInt32) -> some View {
-        Button(title) {
+    private func key(_ title: String, _ name: String, _ sym: UInt32) -> some View {
+        Keycap(title: title, accessibilityName: name) {
             session.key(sym, down: true)
             session.key(sym, down: false)
-            for m in held { session.key(m, down: false) }
-            held.removeAll()
+            releaseHeld()
         }
-        .buttonStyle(.bordered)
+    }
+
+    private func releaseHeld() {
+        for m in held { session.key(m, down: false) }
+        held.removeAll()
     }
 }
 #endif

@@ -11,43 +11,123 @@ public enum LibraryStorage: String, Codable, Sendable, CaseIterable {
 
 /// Serializable library contents. Credentials are never part of this — they live in the Keychain.
 public struct LibrarySnapshot: Codable, Sendable, Equatable {
-    public var version = 1
+    /// Format version. Files from a newer version are opened read-only, never overwritten.
+    public static let currentVersion = 2
+
+    public var version = LibrarySnapshot.currentVersion
     public var screens: [SavedScreen] = []
     public var groups: [ScreenGroup] = []
     public var recents: [RecentConnection] = []
+    /// IDs of deleted computers and groups, with deletion time, so a merge with another
+    /// device's older copy doesn't bring them back. Pruned after 90 days.
+    public var tombstones: [UUID: Date] = [:]
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = ((try? c.decodeIfPresent(Int.self, forKey: .version)) ?? nil) ?? 1
+        // Lossy arrays: one damaged entry must not cost the user every other computer.
+        screens = (try? c.decodeIfPresent([Lossy<SavedScreen>].self, forKey: .screens))?.compactMap(\.value) ?? []
+        groups = (try? c.decodeIfPresent([Lossy<ScreenGroup>].self, forKey: .groups))?.compactMap(\.value) ?? []
+        recents = (try? c.decodeIfPresent([Lossy<RecentConnection>].self, forKey: .recents))?.compactMap(\.value) ?? []
+        tombstones = ((try? c.decodeIfPresent([UUID: Date].self, forKey: .tombstones)) ?? nil) ?? [:]
+    }
+
+    /// Combines two copies of the library, keeping the newer edit of each computer and honouring
+    /// deletions from either side.
+    public static func merge(_ a: LibrarySnapshot, _ b: LibrarySnapshot, now: Date = Date()) -> LibrarySnapshot {
+        var out = LibrarySnapshot()
+        out.tombstones = a.tombstones.merging(b.tombstones, uniquingKeysWith: max)
+            .filter { now.timeIntervalSince($0.value) < 90 * 86_400 }
+        var byID: [UUID: SavedScreen] = [:]
+        for s in a.screens + b.screens {
+            if let existing = byID[s.id], existing.modifiedAt >= s.modifiedAt { continue }
+            byID[s.id] = s
+        }
+        let order = (a.screens + b.screens).map(\.id)
+        var seen = Set<UUID>()
+        out.screens = order.compactMap { id in
+            guard seen.insert(id).inserted, let s = byID[id] else { return nil }
+            if let deleted = out.tombstones[id], deleted >= s.modifiedAt { return nil }
+            return s
+        }
+        var groupIDs = Set<UUID>()
+        out.groups = (a.groups + b.groups).filter { out.tombstones[$0.id] == nil && groupIDs.insert($0.id).inserted }
+        var recentKeys = Set<String>()
+        out.recents = (a.recents + b.recents).sorted { $0.connectedAt > $1.connectedAt }
+            .filter { recentKeys.insert("\($0.host):\($0.port)").inserted }
+            .prefix(Library.maxRecents).map { $0 }
+        return out
+    }
 }
 
-/// The user's saved screens, groups and recents.
+/// Decodes an element if possible, otherwise yields nil instead of failing the array.
+struct Lossy<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+}
+
+/// The user's saved computers, groups and recents.
 @MainActor @Observable
 public final class Library {
+    /// Why the library is not (fully) usable right now.
+    public enum Issue: Equatable, Sendable {
+        /// The file couldn't be read; it was preserved at `backup` and the library is read-only.
+        case unreadable(backup: URL?)
+        /// Written by a newer version of Farsight: shown read-only so it is never downgraded.
+        case newerVersion(Int)
+        /// Waiting for iCloud Drive to download the library to this device.
+        case downloading
+    }
+
     public private(set) var screens: [SavedScreen] = []
     public private(set) var groups: [ScreenGroup] = []
     public private(set) var recents: [RecentConnection] = []
+    public private(set) var issue: Issue?
+    /// The last save failed (disk full, permissions…); edits are kept in memory.
+    public private(set) var saveError: String?
     public var searchText = ""
 
-    public static let maxRecents = 25
+    public nonisolated static let maxRecents = 25
     private let fileURL: URL?
+    private var tombstones: [UUID: Date] = [:]
+    @ObservationIgnored private var watcher: LibraryFileWatcher?
+    @ObservationIgnored private var downloadTask: Task<Void, Never>?
+
+    /// Saves are blocked while the on-disk copy is unreadable, newer, or not downloaded:
+    /// writing then would replace the user's real library with an empty one.
+    public var isReadOnly: Bool { issue != nil }
 
     /// - Parameter fileURL: where to persist; nil keeps the library in memory (previews, tests).
-    public init(fileURL: URL?) {
+    public init(fileURL: URL?, watchForChanges: Bool = false) {
         self.fileURL = fileURL
         load()
+        if watchForChanges, let fileURL {
+            watcher = LibraryFileWatcher(url: fileURL) { [weak self] in
+                Task { @MainActor in self?.reloadFromDisk() }
+            }
+        }
     }
 
-    /// The default location for a storage mode.
-    public static func defaultURL(storage: LibraryStorage, containerIdentifier: String? = nil) -> URL {
+    /// The location for a storage mode, and the mode actually in effect: iCloud falls back to
+    /// local storage when the container is unavailable (signed out, or a build without the
+    /// iCloud entitlement), and callers should tell the user.
+    public nonisolated static func location(storage: LibraryStorage, containerIdentifier: String? = nil) -> (url: URL, storage: LibraryStorage) {
         let fm = FileManager.default
         if storage == .iCloud, let container = fm.url(forUbiquityContainerIdentifier: containerIdentifier) {
             let dir = container.appendingPathComponent("Documents", isDirectory: true)
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            return dir.appendingPathComponent("Library.farsight.json")
+            return (dir.appendingPathComponent("Library.farsight.json"), .iCloud)
         }
         let support = (try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
             ?? fm.temporaryDirectory
         let dir = support.appendingPathComponent("FarsightVNC", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("Library.json")
+        return (dir.appendingPathComponent("Library.json"), .local)
+    }
+
+    public nonisolated static func defaultURL(storage: LibraryStorage, containerIdentifier: String? = nil) -> URL {
+        location(storage: storage, containerIdentifier: containerIdentifier).url
     }
 
     // MARK: Queries
@@ -76,17 +156,41 @@ public final class Library {
         return screens.first { $0.name.lowercased() == k } ?? screens.first { $0.host.lowercased() == k }
     }
 
+    /// A saved computer with this host and port, if any (used to vet links).
+    public func screen(host: String, port: UInt16) -> SavedScreen? {
+        let h = host.lowercased()
+        return screens.first { $0.host.lowercased() == h && $0.port == port }
+    }
+
     // MARK: Mutations
 
-    public func upsert(_ screen: SavedScreen) {
-        if let i = screens.firstIndex(where: { $0.id == screen.id }) { screens[i] = screen } else { screens.append(screen) }
+    private func edit(_ id: UUID, _ change: (inout SavedScreen) -> Void) {
+        guard let i = screens.firstIndex(where: { $0.id == id }) else { return }
+        change(&screens[i])
+        screens[i].modifiedAt = Date()
         save()
     }
 
-    public func delete(_ id: UUID) {
-        screens.removeAll { $0.id == id }
+    public func upsert(_ screen: SavedScreen) {
+        var s = screen
+        s.modifiedAt = Date()
+        if let i = screens.firstIndex(where: { $0.id == s.id }) { screens[i] = s } else { screens.append(s) }
+        tombstones[s.id] = nil
         save()
     }
+
+    /// Removes a computer and returns it, so the caller can offer Undo (`restore`).
+    @discardableResult
+    public func delete(_ id: UUID) -> SavedScreen? {
+        guard let i = screens.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = screens.remove(at: i)
+        tombstones[id] = Date()
+        save()
+        return removed
+    }
+
+    /// Undoes `delete`.
+    public func restore(_ screen: SavedScreen) { upsert(screen) }
 
     public func duplicate(_ id: UUID) -> SavedScreen? {
         guard var copy = screen(id: id) else { return nil }
@@ -94,25 +198,20 @@ public final class Library {
         copy.name += " Copy"
         copy.createdAt = Date()
         copy.lastConnectedAt = nil
-        screens.append(copy)
-        save()
+        upsert(copy)
         return copy
     }
 
-    public func toggleFavorite(_ id: UUID) {
-        guard let i = screens.firstIndex(where: { $0.id == id }) else { return }
-        screens[i].isFavorite.toggle()
-        save()
-    }
+    public func toggleFavorite(_ id: UUID) { edit(id) { $0.isFavorite.toggle() } }
 
     public func markConnected(_ id: UUID, display: Int? = nil) {
-        guard let i = screens.firstIndex(where: { $0.id == id }) else { return }
-        screens[i].lastConnectedAt = Date()
-        if let display, screens[i].rememberDisplay { screens[i].lastDisplay = display }
-        save()
+        edit(id) { s in
+            s.lastConnectedAt = Date()
+            if let display, s.rememberDisplay { s.lastDisplay = display }
+        }
     }
 
-    public func addGroup(_ group: ScreenGroup) { groups.append(group); save() }
+    public func addGroup(_ group: ScreenGroup) { groups.append(group); tombstones[group.id] = nil; save() }
 
     public func renameGroup(_ id: UUID, to name: String) {
         guard let i = groups.firstIndex(where: { $0.id == id }) else { return }
@@ -120,18 +219,29 @@ public final class Library {
         save()
     }
 
-    /// Deletes a group; its screens become ungrouped rather than deleted.
-    public func deleteGroup(_ id: UUID) {
-        groups.removeAll { $0.id == id }
-        for i in screens.indices where screens[i].groupID == id { screens[i].groupID = nil }
+    /// Deletes a group; its computers become ungrouped rather than deleted. Returns what is
+    /// needed to undo.
+    @discardableResult
+    public func deleteGroup(_ id: UUID) -> (group: ScreenGroup, members: [UUID])? {
+        guard let i = groups.firstIndex(where: { $0.id == id }) else { return nil }
+        let group = groups.remove(at: i)
+        var members: [UUID] = []
+        for j in screens.indices where screens[j].groupID == id {
+            screens[j].groupID = nil
+            screens[j].modifiedAt = Date()
+            members.append(screens[j].id)
+        }
+        tombstones[id] = Date()
         save()
+        return (group, members)
     }
 
-    public func move(_ screenID: UUID, to group: UUID?) {
-        guard let i = screens.firstIndex(where: { $0.id == screenID }) else { return }
-        screens[i].groupID = group
-        save()
+    public func restoreGroup(_ group: ScreenGroup, members: [UUID]) {
+        addGroup(group)
+        for id in members { move(id, to: group.id) }
     }
+
+    public func move(_ screenID: UUID, to group: UUID?) { edit(screenID) { $0.groupID = group } }
 
     public func addRecent(host: String, port: UInt16, username: String?, viaSSH: Bool = false) {
         recents.removeAll { $0.host == host && $0.port == port }
@@ -140,9 +250,17 @@ public final class Library {
         save()
     }
 
-    public func clearRecents() { recents.removeAll(); save() }
+    @discardableResult
+    public func clearRecents() -> [RecentConnection] {
+        let old = recents
+        recents.removeAll()
+        save()
+        return old
+    }
 
-    /// Promotes a recent connection to a saved screen.
+    public func restoreRecents(_ list: [RecentConnection]) { recents = list; save() }
+
+    /// Promotes a recent connection to a saved computer.
     @discardableResult
     public func save(recent: RecentConnection, name: String? = nil) -> SavedScreen {
         var s = SavedScreen(name: name ?? recent.host, host: recent.host, port: recent.port)
@@ -156,12 +274,16 @@ public final class Library {
 
     public var snapshot: LibrarySnapshot {
         var s = LibrarySnapshot()
-        s.screens = screens; s.groups = groups; s.recents = recents
+        s.screens = screens; s.groups = groups; s.recents = recents; s.tombstones = tombstones
         return s
     }
 
+    private func apply(_ snap: LibrarySnapshot) {
+        screens = snap.screens; groups = snap.groups; recents = snap.recents; tombstones = snap.tombstones
+    }
+
     public func replace(with snapshot: LibrarySnapshot) {
-        screens = snapshot.screens; groups = snapshot.groups; recents = snapshot.recents
+        apply(snapshot)
         save()
     }
 
@@ -171,13 +293,18 @@ public final class Library {
         return try enc.encode(snapshot)
     }
 
-    /// Merges screens and groups from an export, skipping IDs that already exist.
+    /// Merges computers and groups from an export, skipping IDs that already exist.
+    /// Entries with unusable hosts or SSH settings are dropped rather than imported.
     public func importJSON(_ data: Data) throws -> Int {
-        let dec = JSONDecoder()
-        let incoming = try dec.decode(LibrarySnapshot.self, from: data)
+        let incoming = try JSONDecoder().decode(LibrarySnapshot.self, from: data)
         let known = Set(screens.map(\.id)), knownGroups = Set(groups.map(\.id))
         groups += incoming.groups.filter { !knownGroups.contains($0.id) }
-        let new = incoming.screens.filter { !known.contains($0.id) }
+        let new = incoming.screens.filter { s in
+            !known.contains(s.id)
+                && (s.host.isEmpty ? s.bonjourName != nil : SSHValidation.isValidHost(s.host))
+                && (!s.ssh.enabled || (SSHValidation.isValidUsername(s.ssh.username)
+                                       && (s.ssh.host.isEmpty || SSHValidation.isValidHost(s.ssh.host))))
+        }
         screens += new
         save()
         return new.count
@@ -185,15 +312,120 @@ public final class Library {
 
     // MARK: Persistence
 
+    enum ReadResult { case missing, placeholder, snapshot(LibrarySnapshot), unreadable }
+
+    private nonisolated static func read(_ url: URL) -> ReadResult {
+        let fm = FileManager.default
+        var result = ReadResult.missing
+        var coordError: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordError) { u in
+            guard fm.fileExists(atPath: u.path) else {
+                // iCloud keeps not-yet-downloaded files as ".<name>.icloud" placeholders.
+                let placeholder = u.deletingLastPathComponent().appendingPathComponent(".\(u.lastPathComponent).icloud")
+                result = fm.fileExists(atPath: placeholder.path) ? .placeholder : .missing
+                return
+            }
+            guard let data = try? Data(contentsOf: u),
+                  let snap = try? JSONDecoder().decode(LibrarySnapshot.self, from: data) else {
+                result = .unreadable
+                return
+            }
+            result = .snapshot(snap)
+        }
+        if coordError != nil, case .missing = result { return .unreadable }
+        return result
+    }
+
     private func load() {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
-        let dec = JSONDecoder()
-        guard let snap = try? dec.decode(LibrarySnapshot.self, from: data) else { return }
-        screens = snap.screens; groups = snap.groups; recents = snap.recents
+        guard let fileURL else { return }
+        switch Self.read(fileURL) {
+        case .missing:
+            issue = nil
+        case .snapshot(let snap):
+            apply(snap)
+            issue = snap.version > LibrarySnapshot.currentVersion ? .newerVersion(snap.version) : nil
+        case .placeholder:
+            issue = .downloading
+            try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
+            downloadTask?.cancel()
+            downloadTask = Task { [weak self] in
+                for _ in 0..<120 {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, self.issue == .downloading else { return }
+                    self.load()
+                }
+            }
+        case .unreadable:
+            // Preserve the file so nothing is lost, then stay read-only until the user decides.
+            let backup = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("Library.unreadable-\(Int(Date().timeIntervalSince1970)).json")
+            let copied = (try? FileManager.default.copyItem(at: fileURL, to: backup)) != nil
+            issue = .unreadable(backup: copied ? backup : nil)
+        }
+    }
+
+    /// Picks up edits made by another device or process.
+    public func reloadFromDisk() {
+        guard let fileURL else { return }
+        if case .snapshot(let disk) = Self.read(fileURL), disk.version <= LibrarySnapshot.currentVersion {
+            let merged = LibrarySnapshot.merge(snapshot, disk)
+            if merged != snapshot { apply(merged) }
+            if issue == .downloading { issue = nil }
+        }
+    }
+
+    /// Starts over with an empty library after the user has seen the "unreadable" warning.
+    /// The damaged file stays in its backup.
+    public func resetAfterUnreadable() {
+        guard case .unreadable = issue else { return }
+        issue = nil
+        apply(LibrarySnapshot())
+        save()
     }
 
     private func save() {
-        guard let fileURL, let data = try? exportJSON() else { return }
-        try? data.write(to: fileURL, options: [.atomic])
+        guard let fileURL, !isReadOnly else { return }
+        let local = snapshot
+        var coordError: NSError?
+        var writeError: Error?
+        // Read-merge-write under coordination so two devices (or windows) never clobber each other.
+        NSFileCoordinator(filePresenter: watcher).coordinate(writingItemAt: fileURL, options: .forMerging, error: &coordError) { u in
+            var merged = local
+            if case .snapshot(let disk) = Self.readUncoordinated(u), disk.version <= LibrarySnapshot.currentVersion {
+                merged = LibrarySnapshot.merge(local, disk)
+            }
+            do {
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try enc.encode(merged).write(to: u, options: [.atomic])
+            } catch { writeError = error }
+            if merged != local { Task { @MainActor [weak self] in self?.apply(merged) } }
+        }
+        saveError = (coordError ?? writeError).map { "Couldn't save your library: \($0.localizedDescription)" }
     }
+
+    private nonisolated static func readUncoordinated(_ url: URL) -> ReadResult {
+        guard let data = try? Data(contentsOf: url) else { return .missing }
+        guard let snap = try? JSONDecoder().decode(LibrarySnapshot.self, from: data) else { return .unreadable }
+        return .snapshot(snap)
+    }
+}
+
+/// Notifies when the library file changes underneath us (iCloud sync, another window).
+final class LibraryFileWatcher: NSObject, NSFilePresenter, @unchecked Sendable {
+    let presentedItemURL: URL?
+    let presentedItemOperationQueue = OperationQueue()
+    private let onChange: @Sendable () -> Void
+
+    init(url: URL, onChange: @escaping @Sendable () -> Void) {
+        presentedItemURL = url
+        self.onChange = onChange
+        super.init()
+        presentedItemOperationQueue.maxConcurrentOperationCount = 1
+        NSFileCoordinator.addFilePresenter(self)
+    }
+
+    deinit { NSFileCoordinator.removeFilePresenter(self) }
+
+    func presentedItemDidChange() { onChange() }
 }

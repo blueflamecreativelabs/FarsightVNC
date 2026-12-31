@@ -3,12 +3,16 @@ import FarsightRFB
 
 /// Turns a screen's quality settings into the RFB encodings and levels requested from the server.
 public enum QualityPolicy {
-    public static func configuration(for screen: SavedScreen, host: String? = nil, viewOnly: Bool? = nil) -> RFBConfiguration {
+    /// - Parameters:
+    ///   - host: the host whose locality decides adaptive quality (the SSH host when tunnelling).
+    ///   - pinSecurity: restrict authentication to the computer's configured method. Saved
+    ///     computers pin; ad-hoc connections (Quick Connect, links) accept whatever the server
+    ///     offers, but never send account passwords through VNC authentication (see `RFBClient`).
+    public static func configuration(for screen: SavedScreen, host: String? = nil, viewOnly: Bool? = nil,
+                                     pinSecurity: Bool = true) -> RFBConfiguration {
         var c = RFBConfiguration()
         c.viewOnly = viewOnly ?? screen.viewOnly
-        // Accept servers that require no authentication: nothing secret is sent, and when the
-        // server also offers password/Mac auth, chooseSecurity() still prefers it if we have credentials.
-        c.allowUnauthenticated = true
+        if pinSecurity { c.allowedSecurityTypes = screen.authMethod.allowedSecurityTypes }
         let remote = !NetworkLocality.isLocal(host ?? screen.host)
         let reduce: Bool
         switch screen.qualityMode {
@@ -18,7 +22,8 @@ public enum QualityPolicy {
         }
         if reduce {
             c.encodings = [.copyRect, .tight, .zrle, .hextile, .zlib, .raw]
-            c.jpegQuality = min(screen.colorQuality.jpegLevel ?? 6, 6)
+            // "Lossless" is a promise: compress harder, but never switch on JPEG.
+            c.jpegQuality = screen.colorQuality.jpegLevel.map { min($0, 6) }
             c.compressionLevel = 9
         } else {
             c.encodings = screen.colorQuality == .lossless

@@ -9,16 +9,16 @@ struct FarsightApp: App {
     @State private var model = AppModel()
     @State private var active: ActiveSession?
     @State private var showingSettings = false
+    @Environment(\.scenePhase) private var scenePhase
 
     struct ActiveSession: Identifiable {
         let session: RemoteSession
-        let credentials: (String?, String?)
         var id: UUID { session.id }
     }
 
     var body: some Scene {
         WindowGroup {
-            LibraryView(present: { active = ActiveSession(session: $0, credentials: (nil, nil)) })
+            LibraryView(present: { active = ActiveSession(session: $0) })
                 .environment(model)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -30,16 +30,17 @@ struct FarsightApp: App {
                 }
                 .fullScreenCover(item: $active) { a in
                     NavigationStack {
-                        SessionView(session: a.session, initialCredentials: a.credentials)
+                        SessionView(session: a.session)
                             .navigationBarTitleDisplayMode(.inline)
                     }
                     .environment(model)
                 }
                 .onOpenURL { url in
-                    if let (session, creds) = model.open(url: url) {
-                        active = ActiveSession(session: session, credentials: creds)
-                    }
+                    if let session = model.open(url: url) { active = ActiveSession(session: session) }
                 }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { model.checkAllConnections() }
         }
     }
 }

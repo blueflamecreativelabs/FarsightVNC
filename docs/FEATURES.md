@@ -17,7 +17,7 @@ Legend: ✅ implemented · 🟡 partial · 🗺️ roadmap · 🔒 relies on a p
 | URL schemes | ✅ | `farsight://`, `vnc://`, `ssh://` with `observe`, `ssh-key`, `guest`, `vnc-port` |
 | Shareable links (no password) | ✅ | Context menu › Share Link |
 | Multiple simultaneous sessions | ✅ | One window per session on macOS |
-| SSH tunnel | ✅ macOS · 🗺️ iOS | macOS drives the system OpenSSH client (`~/.ssh/config`, agent, known_hosts, askpass for passwords). iOS needs an embedded SSH stack (swift-nio-ssh) |
+| SSH tunnel | ✅ macOS · 🗺️ iOS | macOS drives the system OpenSSH client (`~/.ssh/config`, agent, strict known_hosts with in-app fingerprint approval, Keychain-saved passwords via askpass). iOS needs an embedded SSH stack (swift-nio-ssh) |
 | Named SSH keys | ✅ | Imported into the Keychain, selectable per screen or via `?ssh-key=` |
 | Account-based remote access relay | 🔒 / 🗺️ | The commercial client uses its own hosted relay. Today use SSH, Tailscale, WireGuard or port forwarding. A self-hostable *Farsight Relay* is on the roadmap |
 | Tailscale device listing | 🗺️ | Tailscale addresses already work in Quick Connect. API-based device import is planned |
@@ -94,7 +94,7 @@ Legend: ✅ implemented · 🟡 partial · 🗺️ roadmap · 🔒 relies on a p
 
 | Capability | Status | Notes |
 |---|---|---|
-| iCloud or on-device library storage | ✅ | iCloud Drive container (needs the iCloud entitlement in signed builds) |
+| iCloud or on-device library storage | ✅ signed builds | iCloud Drive container with merge-on-save. Unsigned builds (`swift run`, `make-app.sh` without an identity) lack the entitlement and fall back to on-device storage, and the app says so |
 | Library export / import (JSON) | ✅ | Not in the reference app |
 | On-disconnect actions | ✅ | Lock screen, log out |
 | Siri / Shortcuts / widgets | 🗺️ | App Intents |

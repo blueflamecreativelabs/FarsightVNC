@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- iCloud Drive library sync. Without it Farsight stores the library locally and says so. -->
+	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array><string>iCloud.org.farsightvnc</string></array>
+	<key>com.apple.developer.ubiquity-container-identifiers</key>
+	<array><string>iCloud.org.farsightvnc</string></array>
+	<key>com.apple.developer.icloud-services</key>
+	<array><string>CloudDocuments</string></array>
+	<!-- Shared Keychain group so passwords saved on one Farsight app are found by the others. -->
+	<key>keychain-access-groups</key>
+	<array><string>$(AppIdentifierPrefix)org.farsightvnc.shared</string></array>
+</dict>
+</plist>

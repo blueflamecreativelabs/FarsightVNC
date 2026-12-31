@@ -31,8 +31,18 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
+/// Strips C0/C1 control characters (terminal escape sequences) from server-supplied text
+/// before printing it: a hostile server name could otherwise retitle the terminal or write the
+/// clipboard through OSC 52.
+func sanitized(_ s: String) -> String {
+    String(String.UnicodeScalarView(s.unicodeScalars.filter { !($0.value < 0x20 || (0x7F...0x9F).contains($0.value)) }))
+}
+
 func password(for url: ConnectionURL, needed: Bool) -> String? {
-    if let p = url.password { return p }
+    if let p = url.password {
+        FileHandle.standardError.write(Data("farsight: warning: passwords in URLs are visible to other users via ps; use $FARSIGHT_PASSWORD instead\n".utf8))
+        return p
+    }
     if let p = ProcessInfo.processInfo.environment["FARSIGHT_PASSWORD"] { return p }
     guard needed else { return nil }
     var buf = [CChar](repeating: 0, count: 256)
@@ -62,9 +72,17 @@ func connect(_ arg: String) async throws -> (RFBClient, RFBServerInfo, SSHTunnel
         o.sshPort = url.port ?? 22
         o.targetPort = url.vncPort
         let t = SSHTunnel(options: o)
-        let port = try await t.start()
+        let socket: String
+        do { socket = try await t.start() } catch SSHTunnelError.unknownHostKey(let prompt) {
+            print("The authenticity of \(prompt.host) can't be established. Host key fingerprints:")
+            for f in prompt.fingerprints { print("  \(f)") }
+            print("Trust this host and continue? [y/N] ", terminator: "")
+            guard readLine()?.lowercased().hasPrefix("y") == true else { fail("host key not trusted") }
+            try HostKeys.trust(prompt)
+            socket = try await t.start()
+        }
         tunnel = t
-        transport = NetworkTransport(host: "127.0.0.1", port: port)
+        transport = NetworkTransport(unixSocketPath: socket)
     } else {
         transport = NetworkTransport(host: url.host, port: url.port ?? 5900)
     }
@@ -79,7 +97,7 @@ func connect(_ arg: String) async throws -> (RFBClient, RFBServerInfo, SSHTunnel
             creds.username = readLine()
         }
         creds.password = password(for: url, needed: true)
-        let retry = url.kind == .ssh ? NetworkTransport(host: "127.0.0.1", port: tunnel!.localPort)
+        let retry = url.kind == .ssh ? NetworkTransport(unixSocketPath: tunnel!.socketPath!)
                                      : NetworkTransport(host: url.host, port: url.port ?? 5900)
         try await retry.open()
         let client = RFBClient(transport: retry, configuration: configuration(), credentials: creds)
@@ -95,7 +113,7 @@ func run() async {
     do {
         switch command {
         case "version", "--version":
-            print("farsight 0.1.0 (FarsightVNC)")
+            print("farsight \(FarsightVersion.string) (FarsightVNC)")
 
         case "discover":
             #if canImport(Network)
@@ -106,7 +124,7 @@ func run() async {
             browser.browseResultsChangedHandler = { results, _ in
                 for r in results {
                     if case let .service(name, _, domain, _) = r.endpoint, seen.insert(name) {
-                        print("\(name)\t\(name).\(domain == "local." ? "local" : domain)")
+                        print("\(sanitized(name))\t\(sanitized(name)).\(domain == "local." ? "local" : sanitized(domain))")
                     }
                 }
             }
@@ -121,7 +139,7 @@ func run() async {
         case "info":
             guard let target = args.first else { fail("usage: farsight info <vnc-url>") }
             let (client, info, tunnel) = try await connect(target)
-            print("Name:        \(info.name)")
+            print("Name:        \(sanitized(info.name))")
             print("Size:        \(info.width)×\(info.height)")
             print("Protocol:    RFB \(info.protocolVersion)\(info.isAppleServer ? " (Apple Screen Sharing)" : "")")
             print("Security:    \(info.securityType)")
@@ -146,12 +164,13 @@ func run() async {
                 await client.disconnect()
             }
             for await event in client.events {
-                if case .framebufferUpdated(let fb, let dirty) = event {
-                    frame = fb
+                if case .frameReady = event, let f = client.frames.take() {
+                    frame = f.framebuffer
                     // The first full (non-incremental) update covers the whole screen.
-                    if dirty.width >= fb.width && dirty.height >= fb.height { gotFull = true }
+                    if f.dirty.width >= f.framebuffer.width && f.dirty.height >= f.framebuffer.height { gotFull = true }
                 }
                 if case .disconnected(let e) = event {
+                    if let f = client.frames.take() { frame = f.framebuffer }
                     if let e { fail(e.localizedDescription) }
                     break
                 }
@@ -173,7 +192,7 @@ func run() async {
             }
             CGImageDestinationAddImage(dest, image, nil)
             guard CGImageDestinationFinalize(dest) else { fail("cannot write \(out.path)") }
-            print("Saved \(info.width)×\(info.height) screenshot of \(info.name) to \(out.path)")
+            print("Saved \(info.width)×\(info.height) screenshot of \(sanitized(info.name)) to \(out.path)")
 
         case "wake":
             guard let mac = args.first else { fail("usage: farsight wake <mac-address>") }

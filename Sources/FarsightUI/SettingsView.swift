@@ -18,6 +18,9 @@ public struct SettingsView: View {
     @State private var exporting = false
     @State private var importingLibrary = false
     @State private var message: String?
+    @State private var keyPendingDeletion: String?
+    @AppStorage(SettingsKey.showPreviews) private var showPreviews = true
+    @AppStorage(SettingsKey.confirmDisconnect) private var confirmDisconnect = true
 
     public init() {}
 
@@ -29,7 +32,14 @@ public struct SettingsView: View {
                     Text("On This Device").tag(LibraryStorage.local.rawValue)
                 }
             } header: { Text("Library") } footer: {
-                Text("iCloud syncs your saved screens across devices. Passwords and SSH keys always stay in the Keychain (synced with iCloud Keychain when iCloud is selected). Takes effect after relaunch.")
+                Text(model.storageNotice ?? "iCloud syncs your saved computers across devices. Passwords stay in the Keychain (synced with iCloud Keychain when iCloud is selected); SSH keys never leave this device. Takes effect after relaunch.")
+            }
+            Section {
+                Toggle("Show screen previews in the library", isOn: $showPreviews)
+                    .onChange(of: showPreviews) { _, on in if !on { ThumbnailStore.shared.removeAll() } }
+                Toggle("Ask before disconnecting", isOn: $confirmDisconnect)
+            } header: { Text("Privacy & Sessions") } footer: {
+                Text("Previews are the last screen you saw, kept on this device only. Turning them off deletes them.")
             }
             Section("Touch & Keyboard") {
                 Picker("Default cursor mode", selection: $cursorMode) {
@@ -46,10 +56,9 @@ public struct SettingsView: View {
                     HStack {
                         Label(name, systemImage: "key")
                         Spacer()
-                        Button(role: .destructive) {
-                            try? model.credentials.setSSHKey(nil, named: name)
-                            reloadKeys()
-                        } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        Button(role: .destructive) { keyPendingDeletion = name } label: { Image(systemName: "trash") }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Delete key \(name)")
                     }
                 }
                 HStack {
@@ -57,7 +66,7 @@ public struct SettingsView: View {
                     Button("Import Private Key…") { importingKey = true }.disabled(keyName.isEmpty)
                 }
             } header: { Text("SSH Keys") } footer: {
-                Text("Keys are stored in the Keychain and referenced by name from screens and ssh:// links (?ssh-key=name).")
+                Text("Keys are stored in this device's Keychain and chosen by name in each computer's settings.")
             }
             Section("Backup") {
                 Button("Export Library…") { exporting = true }
@@ -67,15 +76,24 @@ public struct SettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: reloadKeys)
+        .confirmationDialog("Delete the key “\(keyPendingDeletion ?? "")”?", isPresented: Binding(get: { keyPendingDeletion != nil }, set: { if !$0 { keyPendingDeletion = nil } })) {
+            Button("Delete Key", role: .destructive) {
+                if let name = keyPendingDeletion {
+                    do { try model.credentials.setSSHKey(nil, named: name) } catch { message = error.localizedDescription }
+                }
+                keyPendingDeletion = nil
+                reloadKeys()
+            }
+        } message: { Text("Computers that use it will fall back to ssh-agent. This can't be undone.") }
         .fileImporter(isPresented: $importingKey, allowedContentTypes: [.data, .text, .item]) { result in
             guard case .success(let url) = result else { return }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) {
-                try? model.credentials.setSSHKey(data, named: keyName)
+            do {
+                try model.credentials.setSSHKey(Data(contentsOf: url), named: keyName)
                 keyName = ""
                 reloadKeys()
-            }
+            } catch { message = "Couldn't import the key: \(error.localizedDescription)" }
         }
         .fileExporter(isPresented: $exporting, document: LibraryDocument(data: (try? model.library.exportJSON()) ?? Data()),
                       contentType: .json, defaultFilename: "Farsight Library") { _ in }
@@ -85,7 +103,7 @@ public struct SettingsView: View {
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
                 let n = try model.library.importJSON(Data(contentsOf: url))
-                message = "Imported \(n) screen\(n == 1 ? "" : "s")."
+                message = "Imported \(n) computer\(n == 1 ? "" : "s")."
             } catch { message = "Import failed: \(error.localizedDescription)" }
         }
         #if os(macOS)
