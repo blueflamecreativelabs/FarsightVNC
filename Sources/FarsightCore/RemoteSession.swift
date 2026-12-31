@@ -114,6 +114,14 @@ public final class RemoteSession: Identifiable {
     /// Clipboard actions from menus and the keyboard, handled by the UI's clipboard bridge
     /// (the pasteboard lives in the UI layer).
     public var onClipboardCommand: ((ClipboardCommand) -> Void)?
+    /// Asked before a saved password is read from the Keychain (the "Require Touch ID" setting);
+    /// the argument completes "Farsight wants to …". Returning false keeps saved passwords
+    /// unused, and Farsight asks for the password instead.
+    public var authorizeSavedPasswords: (@MainActor (String) async -> Bool)?
+    /// Set once the user approved using saved passwords for this session, so reconnects
+    /// don't ask again.
+    private var savedPasswordsApproved = false
+    private var savedPasswordsRefused = false
     public var onBell: (() -> Void)?
 
     /// Delays before each reconnect attempt: about a minute in all, long enough to ride out a
@@ -214,7 +222,16 @@ public final class RemoteSession: Identifiable {
         reconnectTask = nil
         var screen = self.screen
         if let username { screen.username = username }
-        let stored = credentialStore?.password(for: screen.id, binding: screen.passwordBinding)
+        let typed = password ?? initialCredentials?.password
+        let savedAllowed = typed == nil ? await mayUseSavedPasswords() : true
+        if !savedAllowed {
+            // Touch ID declined or cancelled: ask for the password rather than failing.
+            self.screen = screen
+            state = .needsCredentials(needsUsername: screen.authMethod == .macUser && screen.username.isEmpty,
+                                      message: "Saved passwords stay locked until you approve with Touch ID. Enter the password to connect.")
+            return
+        }
+        let stored = typed == nil ? credentialStore?.password(for: screen.id, binding: screen.passwordBinding) : nil
         let creds = RFBCredentials(username: (username ?? initialCredentials?.username ?? screen.username).nilIfEmpty,
                                    password: password ?? initialCredentials?.password ?? stored)
         // Link credentials are kept until a connection succeeds, so a detour through host-key
@@ -225,6 +242,25 @@ public final class RemoteSession: Identifiable {
         }
         self.screen = screen
         _ = await establish(credentials: creds, status: "Connecting to \(target.displayName)…")
+    }
+
+    /// Whether saved passwords may be read now, asking the authorizer (Touch ID) first when one
+    /// is set and something is actually saved for this computer.
+    private func mayUseSavedPasswords() async -> Bool {
+        guard let authorize = authorizeSavedPasswords, !savedPasswordsApproved else { return true }
+        guard let store = credentialStore, store.hasSavedPassword(for: screen.id) else { return true }
+        let approved = await authorize("use the saved password for “\(target.displayName)”")
+        savedPasswordsApproved = approved
+        savedPasswordsRefused = !approved
+        return approved
+    }
+
+    /// Saved SSH password, unless the user declined to unlock saved passwords.
+    private var savedSSHPassword: String? {
+        guard !savedPasswordsRefused else { return nil }
+        if authorizeSavedPasswords != nil && !savedPasswordsApproved,
+           credentialStore?.hasSavedPassword(for: screen.id) == true { return nil }
+        return credentialStore?.sshPassword(for: screen.id, binding: screen.sshPasswordBinding)
     }
 
     /// Stops a connection attempt in progress.
@@ -334,7 +370,7 @@ public final class RemoteSession: Identifiable {
                 self.screen.ssh.usePassword = true
                 state = .needsSSHPassword(message: nil)
             case .exited(let m) where m.contains("Permission denied") && screen.ssh.usePassword:
-                let hadPassword = sshPassword != nil || credentialStore?.sshPassword(for: screen.id, binding: screen.sshPasswordBinding) != nil
+                let hadPassword = sshPassword != nil || savedSSHPassword != nil
                 sshPassword = nil
                 state = .needsSSHPassword(message: hadPassword && !m.contains("password required")
                                           ? "The SSH password was not accepted." : nil)
@@ -420,7 +456,7 @@ public final class RemoteSession: Identifiable {
             if let name = screen.ssh.keyName, target.isSaved { opts.privateKey = credentialStore?.sshKey(named: name) }
             opts.restrictIdentities = !target.isSaved
             if screen.ssh.usePassword {
-                guard let pw = sshPassword ?? credentialStore?.sshPassword(for: screen.id, binding: screen.sshPasswordBinding) else {
+                guard let pw = sshPassword ?? savedSSHPassword else {
                     throw SSHTunnelError.exited("Permission denied (password required)")
                 }
                 opts.password = pw

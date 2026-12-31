@@ -21,9 +21,25 @@ public struct SettingsView: View {
     @State private var keyPendingDeletion: String?
     @AppStorage(SettingsKey.showPreviews) private var showPreviews = true
     @AppStorage(SettingsKey.confirmDisconnect) private var confirmDisconnect = true
+    @AppStorage(SettingsKey.requireBiometrics) private var requireBiometrics = false
     @Environment(\.dismiss) private var dismiss
 
     public init() {}
+
+    private static var biometricsFooter: String {
+        "With \(SavedPasswordLock.biometryName ?? "the device password") required, Farsight asks before it uses a password saved in the Keychain. Reconnecting within a session doesn't ask again."
+    }
+
+    /// Turning the lock off needs the same approval, so it can't be switched off by someone
+    /// who only has your unlocked computer.
+    private func setRequireBiometrics(_ on: Bool) {
+        guard !on else { requireBiometrics = true; return }
+        Task {
+            if await SavedPasswordLock.authorize(reason: "stop requiring approval for saved passwords", allowReuse: false) {
+                requireBiometrics = false
+            }
+        }
+    }
 
     public var body: some View {
         Form {
@@ -47,8 +63,13 @@ public struct SettingsView: View {
                 Toggle("Show screen previews in the library", isOn: $showPreviews)
                     .onChange(of: showPreviews) { _, on in if !on { ThumbnailStore.shared.removeAll() } }
                 Toggle("Ask before disconnecting", isOn: $confirmDisconnect)
+                if SavedPasswordLock.isAvailable {
+                    Toggle("Require \(SavedPasswordLock.biometryName ?? "your device password") to use saved passwords",
+                           isOn: Binding(get: { requireBiometrics }, set: setRequireBiometrics))
+                }
             } header: { Text("Privacy & Sessions") } footer: {
-                Text("Previews are the last screen you saw, kept on this device only. Turning them off deletes them.")
+                Text("Previews are the last screen you saw, kept on this device only. Turning them off deletes them."
+                     + (SavedPasswordLock.isAvailable ? " " + Self.biometricsFooter : ""))
             }
             #if !os(macOS)
             Section("Touch & Keyboard") {

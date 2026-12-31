@@ -19,6 +19,9 @@ public protocol CredentialStore: Sendable {
     func sshKey(named name: String) -> Data?
     func setSSHKey(_ key: Data?, named name: String) throws
     func sshKeyNames() -> [String]
+    /// Whether a password or SSH password is saved for the computer, checked without reading
+    /// the secret itself (so it never triggers a Keychain prompt).
+    func hasSavedPassword(for screenID: UUID) -> Bool
 }
 
 public enum CredentialError: Error, LocalizedError {
@@ -136,6 +139,16 @@ public struct KeychainCredentialStore: CredentialStore {
     public func sshKey(named name: String) -> Data? { read(name, kind: .sshKey) }
     public func setSSHKey(_ key: Data?, named name: String) throws { try write(key, name, kind: .sshKey) }
 
+    public func hasSavedPassword(for screenID: UUID) -> Bool {
+        [Kind.password, .sshPassword].contains { kind in
+            var q = query(screenID.uuidString, kind: kind)
+            q[kSecReturnAttributes as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var out: AnyObject?
+            return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess
+        }
+    }
+
     public func sshKeyNames() -> [String] {
         var q = query(nil, kind: .sshKey)
         q[kSecReturnAttributes as String] = true
@@ -169,4 +182,7 @@ public final class MemoryCredentialStore: CredentialStore, @unchecked Sendable {
     public func sshKey(named n: String) -> Data? { lock.withLock { keys[n] } }
     public func setSSHKey(_ k: Data?, named n: String) throws { lock.withLock { keys[n] = k } }
     public func sshKeyNames() -> [String] { lock.withLock { keys.keys.sorted() } }
+    public func hasSavedPassword(for id: UUID) -> Bool {
+        lock.withLock { passwords[id] != nil || sshPasswords[id] != nil }
+    }
 }

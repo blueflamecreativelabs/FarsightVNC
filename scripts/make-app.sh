@@ -3,7 +3,8 @@
 # Usage: scripts/make-app.sh [debug|release]   → build/FarsightVNC.app
 # Set SIGN_IDENTITY="Developer ID Application: …" to sign with the hardened runtime and
 # FarsightVNC-Direct.entitlements (no iCloud or Keychain groups: those need a provisioning
-# profile, so use the Xcode project for them); otherwise the app is ad-hoc signed for local use.
+# profile, so use the Xcode project for them). Otherwise it is signed with the local identity
+# from scripts/make-local-signing-cert.sh when present, or ad-hoc.
 set -eu
 CONFIG="${1:-release}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,11 +30,17 @@ else
   cp "$ROOT/Apps/macOS/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 fi
 
+LOCAL_IDENTITY="${LOCAL_SIGN_IDENTITY:-Farsight Local Signing}"
 if [ -n "${SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/Apps/macOS/FarsightVNC-Direct.entitlements" --sign "$SIGN_IDENTITY" "$APP"
+elif security find-certificate -c "$LOCAL_IDENTITY" >/dev/null 2>&1; then
+  # Same certificate every build (scripts/make-local-signing-cert.sh), so the Keychain keeps
+  # recognising the app and "Always Allow" sticks across rebuilds.
+  codesign --force --sign "$LOCAL_IDENTITY" "$APP"
 else
-  # Ad-hoc signature so Gatekeeper and the Keychain accept the local build.
+  # Ad-hoc signature: runs locally, but every build looks new to the Keychain, which asks for
+  # your login password again. Run scripts/make-local-signing-cert.sh once to avoid that.
   codesign --force --sign - "$APP"
 fi
 codesign --verify --strict "$APP"
