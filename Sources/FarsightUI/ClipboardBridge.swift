@@ -22,6 +22,9 @@ final class ClipboardBridge {
     private(set) var hasPendingRemote = false
     private weak var session: RemoteSession?
     private var timer: Timer?
+    /// Last text sent to the remote side, so the same copy isn't sent twice.
+    private var lastSent: String?
+    private var wasConnected = false
     #if os(macOS)
     private var changeCount = NSPasteboard.general.changeCount
     #else
@@ -46,45 +49,78 @@ final class ClipboardBridge {
             guard let self, let session else { return }
             guard session.sharedClipboard else { return }
             self.lastRemote = text
+            self.lastSent = nil // the remote clipboard no longer holds what was sent last
             if self.isActive && Self.autoApplyRemote {
                 self.writeLocal(text); self.hasPendingRemote = false
             } else {
                 self.hasPendingRemote = true
             }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+        session.onClipboardCommand = { [weak self] command in
+            guard let self else { return }
+            switch command {
+            case .send: self.sendNow()
+            case .receive: self.receiveNow()
+            case .willPaste: self.syncLocal()
+            }
+        }
+        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
+        // .common keeps polling while a menu is open or the window is being dragged.
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     /// Call when the session window gains or loses focus (or the app goes to the background).
     func setActive(_ active: Bool) {
         guard active != isActive else { return }
         isActive = active
-        // Coming back: anything the user copied elsewhere meanwhile is newer and is sent.
-        if active { poll() }
+        // Coming back: whatever is on the local clipboard now is what the user means to paste.
+        if active { syncLocal() }
     }
 
     func detach() {
         timer?.invalidate()
         timer = nil
         session?.onRemoteClipboard = nil
+        session?.onClipboardCommand = nil
     }
 
     private func poll() {
-        guard isActive, let session, session.sharedClipboard, case .connected = session.state else { return }
+        guard let session else { return }
+        let connected = session.state == .connected
+        defer { wasConnected = connected }
+        // Just connected (or reconnected): the server starts with an empty clipboard, so send
+        // what is already on the local one, even though it was copied before connecting.
+        if connected && !wasConnected { lastSent = nil; syncLocal(); return }
         #if os(macOS)
         let current = NSPasteboard.general.changeCount
         #else
         let current = UIPasteboard.general.changeCount
         #endif
         guard current != changeCount else { return }
-        changeCount = current
-        if let text = readLocal(), text != lastRemote {
-            session.sendClipboard(text)
-            // The user's own copy is newer than anything waiting from the remote side.
-            hasPendingRemote = false
-        }
+        syncLocal()
+    }
+
+    /// Sends the local clipboard if sharing is on, this session is the one in use, and the text
+    /// isn't already on the remote side (sent before, or just received from it).
+    private func syncLocal() {
+        guard isActive, let session, session.sharedClipboard, session.state == .connected else { return }
+        #if os(macOS)
+        changeCount = NSPasteboard.general.changeCount
+        #else
+        changeCount = UIPasteboard.general.changeCount
+        #endif
+        guard let text = readLocal(), text != lastSent, text != lastRemote else { return }
+        send(text)
+    }
+
+    private func send(_ text: String) {
+        session?.sendClipboard(text)
+        lastSent = text
+        // The user's own copy is newer than anything waiting from the remote side.
+        hasPendingRemote = false
     }
 
     /// Drops waiting remote text (e.g. sharing was turned off).
@@ -92,11 +128,13 @@ final class ClipboardBridge {
 
     /// "Send Clipboard": push the local clipboard now.
     func sendNow() {
-        if let text = readLocal() { session?.sendClipboard(text) }
+        guard let session, session.sharedClipboard else { return }
+        if let text = readLocal() { send(text) }
     }
 
     /// "Get Clipboard": copy the most recent remote clipboard locally.
     func receiveNow() {
+        guard session?.sharedClipboard == true else { return }
         if let lastRemote { writeLocal(lastRemote) }
         hasPendingRemote = false
     }

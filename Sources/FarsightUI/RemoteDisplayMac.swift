@@ -306,6 +306,9 @@ final class RemoteDisplayNSView: NSView {
         }
         guard let k = keysym(for: e) else { return false }
         releaseChordArmed = false
+        // ⌘V pastes on the remote side: send the local clipboard first, so it is what gets
+        // pasted even if it was copied before this window was in front.
+        if mods == .command && key == "v" { session?.onClipboardCommand?(.willPaste) }
         session?.key(k, down: true)
         session?.key(k, down: false)
         return true
