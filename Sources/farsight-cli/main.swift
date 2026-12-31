@@ -26,9 +26,28 @@ URLs: vnc://[user@]host[:port]  ·  ssh://[user@]sshhost[:port]?vnc-port=5900
 Passwords are read from $FARSIGHT_PASSWORD, or prompted for (never pass them on the command line).
 """
 
+/// Every ssh the CLI starts, so no exit path (errors, Ctrl-C) leaves one running.
+final class TunnelRegistry: @unchecked Sendable {
+    private var tunnels: [SSHTunnel] = []
+    private let lock = NSLock()
+    func add(_ t: SSHTunnel) { lock.withLock { tunnels.append(t) } }
+    func stopAll() { for t in lock.withLock({ tunnels }) { t.stop() } }
+}
+let tunnels = TunnelRegistry()
+
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("farsight: \(message)\n".utf8))
+    tunnels.stopAll()
     exit(1)
+}
+
+signal(SIGINT, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+let signalSources = [SIGINT, SIGTERM].map { sig -> DispatchSourceSignal in
+    let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    src.setEventHandler { tunnels.stopAll(); exit(128 + sig) }
+    src.resume()
+    return src
 }
 
 /// Strips C0/C1 control characters (terminal escape sequences) from server-supplied text
@@ -72,6 +91,7 @@ func connect(_ arg: String) async throws -> (RFBClient, RFBServerInfo, SSHTunnel
         o.sshPort = url.port ?? 22
         o.targetPort = url.vncPort
         let t = SSHTunnel(options: o)
+        tunnels.add(t)
         let socket: String
         do { socket = try await t.start() } catch SSHTunnelError.unknownHostKey(let prompt) {
             print("The authenticity of \(prompt.host) can't be established. Host key fingerprints:")
@@ -208,6 +228,7 @@ func run() async {
     } catch {
         fail((error as? LocalizedError)?.errorDescription ?? "\(error)")
     }
+    tunnels.stopAll()
     exit(0)
 }
 

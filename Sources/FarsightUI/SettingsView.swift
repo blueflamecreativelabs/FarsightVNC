@@ -21,6 +21,7 @@ public struct SettingsView: View {
     @State private var keyPendingDeletion: String?
     @AppStorage(SettingsKey.showPreviews) private var showPreviews = true
     @AppStorage(SettingsKey.confirmDisconnect) private var confirmDisconnect = true
+    @Environment(\.dismiss) private var dismiss
 
     public init() {}
 
@@ -41,6 +42,7 @@ public struct SettingsView: View {
             } header: { Text("Privacy & Sessions") } footer: {
                 Text("Previews are the last screen you saw, kept on this device only. Turning them off deletes them.")
             }
+            #if !os(macOS)
             Section("Touch & Keyboard") {
                 Picker("Default cursor mode", selection: $cursorMode) {
                     Text("Touch").tag(CursorMode.touch.rawValue)
@@ -51,6 +53,9 @@ public struct SettingsView: View {
                 }
                 Toggle("Show shortcut bar", isOn: $showShortcutBar)
             }
+            #endif
+            #if os(macOS)
+            // SSH tunnels and file transfer run on the Mac only.
             Section {
                 ForEach(keyNames, id: \.self) { name in
                     HStack {
@@ -68,6 +73,7 @@ public struct SettingsView: View {
             } header: { Text("SSH Keys") } footer: {
                 Text("Keys are stored in this device's Keychain and chosen by name in each computer's settings.")
             }
+            #endif
             Section("Backup") {
                 Button("Export Library…") { exporting = true }
                 Button("Import Library…") { importingLibrary = true }
@@ -75,6 +81,11 @@ public struct SettingsView: View {
             if let message { Text(message).foregroundStyle(.secondary) }
         }
         .formStyle(.grouped)
+        #if !os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        }
+        #endif
         .onAppear(perform: reloadKeys)
         .confirmationDialog("Delete the key “\(keyPendingDeletion ?? "")”?", isPresented: Binding(get: { keyPendingDeletion != nil }, set: { if !$0 { keyPendingDeletion = nil } })) {
             Button("Delete Key", role: .destructive) {

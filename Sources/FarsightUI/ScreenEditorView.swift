@@ -42,7 +42,7 @@ struct ScreenEditorView: View {
                             #endif
                         if !screen.host.isEmpty && !hostIsValid {
                             Label("Enter a host name or IP address.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.caption).foregroundStyle(Color.warningText)
                         }
                     }
                     Picker("Platform", selection: Binding(get: { screen.platform }, set: { setPlatform($0) })) {
@@ -55,13 +55,13 @@ struct ScreenEditorView: View {
                         ForEach(AuthMethod.allCases) { Text($0.displayName).tag($0) }
                     }
                     if screen.authMethod == .macUser {
-                        TextField("Account name", text: $screen.username).autocorrectionDisabled()
+                        TextField("Account name", text: $screen.username).autocorrectionDisabled().textContentType(.username)
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             #endif
                     }
                     if screen.authMethod != .none {
-                        SecureField("Password", text: $password, prompt: Text("Saved in your Keychain"))
+                        SecureField("Password", text: $password, prompt: Text("Saved in your Keychain")).textContentType(.password)
                             .onChange(of: password) { passwordEdited = true }
                     }
                 } header: { Text("Sign In") } footer: {
@@ -82,7 +82,7 @@ struct ScreenEditorView: View {
                             Text("Password").tag(true)
                         }
                         if screen.ssh.usePassword {
-                            SecureField("SSH password", text: $sshPassword, prompt: Text("Saved in your Keychain"))
+                            SecureField("SSH password", text: $sshPassword, prompt: Text("Saved in your Keychain")).textContentType(.password)
                                 .onChange(of: sshPassword) { sshPasswordEdited = true }
                         } else {
                             Picker("Key", selection: $screen.ssh.keyName) {
@@ -92,7 +92,7 @@ struct ScreenEditorView: View {
                         }
                         if !sshIsValid {
                             Label("Check the SSH host and user name.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.caption).foregroundStyle(Color.warningText)
                         }
                     }
                 } header: { Text("Secure Connection") } footer: {
@@ -144,7 +144,7 @@ struct ScreenEditorView: View {
                             .autocorrectionDisabled()
                         if !macIsValid {
                             Label("Enter a MAC address like a4:83:e7:12:34:56.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.caption).foregroundStyle(Color.warningText)
                         }
                     }
                 }
@@ -259,6 +259,8 @@ struct CredentialPrompt: View {
     let initialUsername: String
     let canRemember: Bool
     var title: String? = nil
+    /// The VNC session itself isn't encrypted (no SSH tunnel): say so before a password is typed.
+    var unencrypted = false
     let submit: (String?, String, Bool) -> Void
     let cancel: () -> Void
     @State private var username = ""
@@ -274,15 +276,17 @@ struct CredentialPrompt: View {
                 .font(.headline).multilineTextAlignment(.center)
             if let message {
                 Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(.red)
+                    .font(.callout).foregroundStyle(Color.dangerText)
                     .padding(Space.s)
                     .background(.red.opacity(0.1), in: RoundedRectangle(cornerRadius: Radius.sm))
             }
+            if unencrypted { UnencryptedNotice() }
             if needsUsername {
                 TextField("Account name", text: $username).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                    .textContentType(.username)
                     .focused($field, equals: .user).onSubmit { field = .password }
             }
-            SecureField("Password", text: $password).textFieldStyle(.roundedBorder)
+            SecureField("Password", text: $password).textFieldStyle(.roundedBorder).textContentType(.password)
                 .focused($field, equals: .password).onSubmit(go)
             if canRemember { Toggle("Remember in Keychain", isOn: $remember) }
             HStack {
@@ -299,6 +303,22 @@ struct CredentialPrompt: View {
     }
 
     private func go() { submit(needsUsername ? username : nil, password, remember && canRemember) }
+}
+
+/// Explains that a session without an SSH tunnel can be watched or impersonated on the network.
+struct UnencryptedNotice: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: Space.s) {
+            Image(systemName: "lock.open.trianglebadge.exclamationmark").foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text("This connection isn't encrypted. Someone on the same network could watch the screen, or pose as this computer to capture your password. Use an SSH tunnel for networks you don't trust.")
+                .font(.callout).foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Space.s)
+        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: Radius.sm))
+        .accessibilityElement(children: .combine)
+    }
 }
 
 /// First contact with an SSH server: show its fingerprints before trusting it.
@@ -322,8 +342,9 @@ struct HostKeyApprovalView: View {
             .background(.quaternary, in: RoundedRectangle(cornerRadius: Radius.sm))
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
-                Button("Trust and Connect", action: approve).keyboardShortcut(.defaultAction)
+                // Return must never trust a key: Cancel is the default, trusting takes a click.
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.defaultAction)
+                Button("Trust and Connect", action: approve).buttonStyle(.bordered)
             }
         }
         .padding(Space.xl)

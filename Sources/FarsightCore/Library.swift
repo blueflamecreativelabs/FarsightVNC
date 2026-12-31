@@ -21,6 +21,10 @@ public struct LibrarySnapshot: Codable, Sendable, Equatable {
     /// IDs of deleted computers and groups, with deletion time, so a merge with another
     /// device's older copy doesn't bring them back. Pruned after 90 days.
     public var tombstones: [UUID: Date] = [:]
+    /// "Clear Recents" as a last-writer-wins register: recents connected before
+    /// `recentsClearedAt` are hidden everywhere; `recentsClearedChangedAt` orders clear vs. undo.
+    public var recentsClearedAt: Date?
+    public var recentsClearedChangedAt: Date?
     public init() {}
 
     public init(from decoder: Decoder) throws {
@@ -31,6 +35,8 @@ public struct LibrarySnapshot: Codable, Sendable, Equatable {
         groups = (try? c.decodeIfPresent([Lossy<ScreenGroup>].self, forKey: .groups))?.compactMap(\.value) ?? []
         recents = (try? c.decodeIfPresent([Lossy<RecentConnection>].self, forKey: .recents))?.compactMap(\.value) ?? []
         tombstones = ((try? c.decodeIfPresent([UUID: Date].self, forKey: .tombstones)) ?? nil) ?? [:]
+        recentsClearedAt = (try? c.decodeIfPresent(Date.self, forKey: .recentsClearedAt)) ?? nil
+        recentsClearedChangedAt = (try? c.decodeIfPresent(Date.self, forKey: .recentsClearedChangedAt)) ?? nil
     }
 
     /// Combines two copies of the library, keeping the newer edit of each computer and honouring
@@ -51,11 +57,26 @@ public struct LibrarySnapshot: Codable, Sendable, Equatable {
             if let deleted = out.tombstones[id], deleted >= s.modifiedAt { return nil }
             return s
         }
-        var groupIDs = Set<UUID>()
-        out.groups = (a.groups + b.groups).filter { out.tombstones[$0.id] == nil && groupIDs.insert($0.id).inserted }
+        var groupsByID: [UUID: ScreenGroup] = [:]
+        for g in a.groups + b.groups {
+            if let existing = groupsByID[g.id], existing.modifiedAt >= g.modifiedAt { continue }
+            groupsByID[g.id] = g
+        }
+        var groupSeen = Set<UUID>()
+        out.groups = (a.groups + b.groups).map(\.id).compactMap { id in
+            guard groupSeen.insert(id).inserted, let g = groupsByID[id] else { return nil }
+            if let deleted = out.tombstones[id], deleted >= g.modifiedAt { return nil }
+            return g
+        }
+        // The newer clear/undo wins.
+        let aChanged = a.recentsClearedChangedAt ?? .distantPast, bChanged = b.recentsClearedChangedAt ?? .distantPast
+        let winner = aChanged >= bChanged ? a : b
+        out.recentsClearedAt = winner.recentsClearedAt
+        out.recentsClearedChangedAt = winner.recentsClearedChangedAt
+        let cutoff = out.recentsClearedAt ?? .distantPast
         var recentKeys = Set<String>()
         out.recents = (a.recents + b.recents).sorted { $0.connectedAt > $1.connectedAt }
-            .filter { recentKeys.insert("\($0.host):\($0.port)").inserted }
+            .filter { $0.connectedAt > cutoff && recentKeys.insert("\($0.host):\($0.port)").inserted }
             .prefix(Library.maxRecents).map { $0 }
         return out
     }
@@ -91,6 +112,8 @@ public final class Library {
     public nonisolated static let maxRecents = 25
     private let fileURL: URL?
     private var tombstones: [UUID: Date] = [:]
+    private var recentsClearedAt: Date?
+    private var recentsClearedChangedAt: Date?
     @ObservationIgnored private var watcher: LibraryFileWatcher?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
 
@@ -211,11 +234,19 @@ public final class Library {
         }
     }
 
-    public func addGroup(_ group: ScreenGroup) { groups.append(group); tombstones[group.id] = nil; save() }
+    public func addGroup(_ group: ScreenGroup) {
+        var g = group
+        g.modifiedAt = Date()
+        groups.removeAll { $0.id == g.id }
+        groups.append(g)
+        tombstones[g.id] = nil
+        save()
+    }
 
     public func renameGroup(_ id: UUID, to name: String) {
         guard let i = groups.firstIndex(where: { $0.id == id }) else { return }
         groups[i].name = name
+        groups[i].modifiedAt = Date()
         save()
     }
 
@@ -250,15 +281,30 @@ public final class Library {
         save()
     }
 
+    /// What `clearRecents` removed, for Undo.
+    public struct ClearedRecents: Equatable, Sendable {
+        public var recents: [RecentConnection]
+        var previousClearedAt: Date?
+    }
+
     @discardableResult
-    public func clearRecents() -> [RecentConnection] {
-        let old = recents
+    public func clearRecents() -> ClearedRecents {
+        let old = ClearedRecents(recents: recents, previousClearedAt: recentsClearedAt)
+        let now = Date()
+        // Cover entries stamped slightly in the future by another device's clock.
+        recentsClearedAt = max(now, recents.map(\.connectedAt).max() ?? now)
         recents.removeAll()
+        recentsClearedChangedAt = now
         save()
         return old
     }
 
-    public func restoreRecents(_ list: [RecentConnection]) { recents = list; save() }
+    public func restoreRecents(_ cleared: ClearedRecents) {
+        recents = cleared.recents
+        recentsClearedAt = cleared.previousClearedAt
+        recentsClearedChangedAt = Date()
+        save()
+    }
 
     /// Promotes a recent connection to a saved computer.
     @discardableResult
@@ -275,11 +321,13 @@ public final class Library {
     public var snapshot: LibrarySnapshot {
         var s = LibrarySnapshot()
         s.screens = screens; s.groups = groups; s.recents = recents; s.tombstones = tombstones
+        s.recentsClearedAt = recentsClearedAt; s.recentsClearedChangedAt = recentsClearedChangedAt
         return s
     }
 
     private func apply(_ snap: LibrarySnapshot) {
         screens = snap.screens; groups = snap.groups; recents = snap.recents; tombstones = snap.tombstones
+        recentsClearedAt = snap.recentsClearedAt; recentsClearedChangedAt = snap.recentsClearedChangedAt
     }
 
     public func replace(with snapshot: LibrarySnapshot) {
@@ -295,17 +343,32 @@ public final class Library {
 
     /// Merges computers and groups from an export, skipping IDs that already exist.
     /// Entries with unusable hosts or SSH settings are dropped rather than imported.
+    ///
+    /// An export is a file from anywhere, so imported computers don't inherit privileges that
+    /// only the user should grant: which stored SSH key to use, and clipboard sharing.
     public func importJSON(_ data: Data) throws -> Int {
         let incoming = try JSONDecoder().decode(LibrarySnapshot.self, from: data)
         let known = Set(screens.map(\.id)), knownGroups = Set(groups.map(\.id))
-        groups += incoming.groups.filter { !knownGroups.contains($0.id) }
+        let now = Date()
+        // Importing is an explicit choice: it revives anything deleted since the export.
+        for var g in incoming.groups where !knownGroups.contains(g.id) {
+            g.modifiedAt = now
+            tombstones[g.id] = nil
+            groups.append(g)
+        }
         let new = incoming.screens.filter { s in
             !known.contains(s.id)
                 && (s.host.isEmpty ? s.bonjourName != nil : SSHValidation.isValidHost(s.host))
                 && (!s.ssh.enabled || (SSHValidation.isValidUsername(s.ssh.username)
                                        && (s.ssh.host.isEmpty || SSHValidation.isValidHost(s.ssh.host))))
         }
-        screens += new
+        for var s in new {
+            s.ssh.keyName = nil
+            s.sharedClipboard = false
+            s.modifiedAt = now
+            tombstones[s.id] = nil
+            screens.append(s)
+        }
         save()
         return new.count
     }
@@ -385,6 +448,7 @@ public final class Library {
 
     private func save() {
         guard let fileURL, !isReadOnly else { return }
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let local = snapshot
         var coordError: NSError?
         var writeError: Error?

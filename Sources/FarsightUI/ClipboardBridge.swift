@@ -9,9 +9,16 @@ import UIKit
 #endif
 
 /// Two-way clipboard sync between the local pasteboard and a session.
+///
+/// Sync happens only while the session's window is the one the user is working in: a remote
+/// computer can't rewrite the local clipboard behind the user's back (pastejacking), and
+/// what the user copies in other apps isn't streamed to every open session.
 @MainActor @Observable
 final class ClipboardBridge {
     private(set) var lastRemote: String?
+    /// Remote text that arrived while inactive; applied when the window becomes active.
+    private var deferredRemote: String?
+    private(set) var isActive = false
     private weak var session: RemoteSession?
     private var timer: Timer?
     #if os(macOS)
@@ -25,10 +32,24 @@ final class ClipboardBridge {
         session.onRemoteClipboard = { [weak self, weak session] text in
             guard let self, let session else { return }
             self.lastRemote = text
-            if session.sharedClipboard { self.writeLocal(text) }
+            guard session.sharedClipboard else { return }
+            if self.isActive { self.writeLocal(text) } else { self.deferredRemote = text }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
+        }
+    }
+
+    /// Call when the session window gains or loses focus (or the app goes to the background).
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        guard active else { return }
+        if let text = deferredRemote, session?.sharedClipboard == true {
+            deferredRemote = nil
+            writeLocal(text)
+        } else {
+            poll()
         }
     }
 
@@ -39,7 +60,7 @@ final class ClipboardBridge {
     }
 
     private func poll() {
-        guard let session, session.sharedClipboard, case .connected = session.state else { return }
+        guard isActive, let session, session.sharedClipboard, case .connected = session.state else { return }
         #if os(macOS)
         let current = NSPasteboard.general.changeCount
         #else

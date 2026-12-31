@@ -11,14 +11,19 @@ public struct PendingLink: Identifiable, Equatable {
     public let id = UUID()
     public let url: ConnectionURL
     public let screen: SavedScreen
-    public var credentials: RFBCredentials { RFBCredentials(username: url.username, password: url.password) }
+    /// The link names a computer already in the library (it connects with its saved settings).
+    public var isSaved = false
+    /// VNC sign-in from the link. In an ssh:// link the user and password belong to SSH.
+    public var credentials: RFBCredentials {
+        url.kind == .ssh ? RFBCredentials() : RFBCredentials(username: url.username, password: url.password)
+    }
 }
 
 /// Something the user just removed, kept briefly so it can be undone.
 public enum UndoableDeletion: Equatable {
     case computer(SavedScreen)
     case group(ScreenGroup, members: [UUID])
-    case recents([RecentConnection])
+    case recents(Library.ClearedRecents)
 
     public var message: String {
         switch self {
@@ -107,9 +112,11 @@ public final class AppModel {
         for s in sessions.values { s.checkConnection() }
     }
 
-    public func close(_ id: UUID) async {
+    /// Closes a session. The on-disconnect action (lock / log out) runs only when the user
+    /// chose Disconnect, never because a window went away.
+    public func close(_ id: UUID, runAction: Bool = false) async {
         guard let s = sessions[id] else { return }
-        await s.disconnect()
+        await s.disconnect(runAction: runAction)
         if case .saved(let screen) = s.target { library.markConnected(screen.id, display: s.selectedDisplay) }
         sessions[id] = nil
     }
@@ -128,17 +135,21 @@ public final class AppModel {
 
     /// Handles farsight://, vnc:// and ssh:// URLs opened from outside the app.
     ///
-    /// Links to a saved computer open it directly; anything else waits for confirmation in
-    /// `pendingLink`. Returns a session only when no confirmation is needed.
+    /// Every link waits for confirmation in `pendingLink`, even one naming a saved computer:
+    /// a web page shouldn't be able to open sessions (and their saved credentials) on its own.
+    /// Returns nil; the session is made by `confirmPendingLink`.
     public func open(url: URL) -> RemoteSession? {
         guard let parsed = ConnectionURL(url) else {
             alertMessage = "Farsight can't open this link."
             return nil
         }
         if let saved = savedMatch(for: parsed) {
-            return makeSession(.saved(saved), observe: parsed.observe)
+            var link = PendingLink(url: parsed, screen: saved)
+            link.isSaved = true
+            pendingLink = link
+        } else {
+            pendingLink = PendingLink(url: parsed, screen: adHocScreen(for: parsed))
         }
-        pendingLink = PendingLink(url: parsed, screen: adHocScreen(for: parsed))
         return nil
     }
 
@@ -146,14 +157,19 @@ public final class AppModel {
     public func confirmPendingLink() -> RemoteSession? {
         guard let link = pendingLink else { return nil }
         pendingLink = nil
-        return makeSession(.adHoc(link.screen), observe: link.url.observe, credentials: link.credentials)
+        if link.isSaved { return makeSession(.saved(link.screen), observe: link.url.observe) }
+        let session = makeSession(.adHoc(link.screen), observe: link.url.observe, credentials: link.credentials)
+        if link.url.kind == .ssh, let pw = link.url.password { session.presetSSHPassword(pw) }
+        return session
     }
 
     /// Quick Connect: typed by the user, so no confirmation, but still ad hoc.
     public func open(_ u: ConnectionURL) -> RemoteSession {
         if let saved = savedMatch(for: u) { return makeSession(.saved(saved), observe: u.observe) }
-        return makeSession(.adHoc(adHocScreen(for: u)), observe: u.observe,
-                           credentials: RFBCredentials(username: u.kind == .ssh ? nil : u.username, password: u.password))
+        let session = makeSession(.adHoc(adHocScreen(for: u)), observe: u.observe,
+                                  credentials: u.kind == .ssh ? RFBCredentials() : RFBCredentials(username: u.username, password: u.password))
+        if u.kind == .ssh, let pw = u.password { session.presetSSHPassword(pw) }
+        return session
     }
 
     private func savedMatch(for u: ConnectionURL) -> SavedScreen? {
@@ -174,6 +190,7 @@ public final class AppModel {
             screen.ssh.host = u.host
             screen.ssh.port = u.port ?? 22
             screen.ssh.username = u.username ?? ""
+            screen.ssh.usePassword = u.password != nil
             // A link may not pick which of the user's stored private keys gets used.
             screen.ssh.keyName = nil
             screen.port = u.vncPort
@@ -232,13 +249,14 @@ public final class AppModel {
         switch d {
         case .computer(let s): library.restore(s)
         case .group(let g, let members): library.restoreGroup(g, members: members)
-        case .recents(let list): library.restoreRecents(list)
+        case .recents(let cleared): library.restoreRecents(cleared)
         }
     }
 
     private func offerUndo(_ d: UndoableDeletion) {
         finalizeDeletion()
         lastDeletion = d
+        AccessibilityNotification.Announcement("\(d.message). Undo is available.").post()
         deletionTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled else { return }

@@ -63,11 +63,11 @@ open FarsightVNC.xcodeproj
 |---|---|
 | `farsight://Studio-Mac` | Opens the saved computer named (or with host) `Studio-Mac` |
 | `vnc://[user[:pass]@]host[:port]` | Connects to an unsaved computer (default port 5900) |
-| `ssh://[user@]sshhost[:sshport]` | Connects through an SSH tunnel to the VNC server on that host (Quick Connect, or `farsight://` links) |
+| `ssh://[user[:pass]@]sshhost[:sshport]` | Connects through an SSH tunnel to the VNC server on that host (Mac only). The user and password are for SSH. |
 
-Query options (case-sensitive): `observe=true` (view only), `ssh-key=<stored key name>`, `guest=true`, `vnc-port=<port>`. URL-encode values that contain spaces. *Share Link* never includes your password.
+Query options (case-sensitive): `observe=true` (view only), `ssh-key=<stored key name>` (honoured only in Quick Connect for a saved computer), `guest=true`, `vnc-port=<port>`. URL-encode values that contain spaces. *Share Link* never includes your password.
 
-Links that point at a computer in your library open it directly. Any other link shows the destination and asks before connecting. Links can't choose one of your stored SSH keys, and they never get file upload or shared-clipboard access until you save the computer.
+Every link shows where it goes and asks before connecting, including links to computers in your library; Return cancels. Links can't choose one of your stored SSH keys or offer your ssh-agent identities, and they never get file upload or shared-clipboard access until you save the computer.
 
 ## CLI
 

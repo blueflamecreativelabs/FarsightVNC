@@ -133,13 +133,16 @@ public struct SSHTunnelSettings: Codable, Sendable, Equatable, Hashable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = SSHTunnelSettings()
+        func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T { ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? fallback }
+        // `enabled` is security-relevant: a damaged value must never silently turn the tunnel
+        // off and send the session in the clear, so it fails the whole computer instead.
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
-        host = try c.decodeIfPresent(String.self, forKey: .host) ?? d.host
-        port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? d.port
-        username = try c.decodeIfPresent(String.self, forKey: .username) ?? d.username
-        usePassword = (try? c.decodeIfPresent(Bool.self, forKey: .usePassword)) ?? nil ?? d.usePassword
-        keyName = try c.decodeIfPresent(String.self, forKey: .keyName)
-        uploadDirectory = try c.decodeIfPresent(String.self, forKey: .uploadDirectory) ?? d.uploadDirectory
+        host = v(.host, d.host)
+        port = v(.port, d.port)
+        username = v(.username, d.username)
+        usePassword = v(.usePassword, d.usePassword)
+        keyName = v(.keyName, nil as String?)
+        uploadDirectory = v(.uploadDirectory, d.uploadDirectory)
     }
 }
 
@@ -212,7 +215,8 @@ public struct SavedScreen: Codable, Sendable, Identifiable, Equatable, Hashable 
         groupID = v(.groupID, nil as UUID?)
         tags = v(.tags, d.tags)
         isFavorite = v(.isFavorite, d.isFavorite)
-        ssh = v(.ssh, d.ssh)
+        // Strict: falling back to defaults here would turn a computer's SSH tunnel off.
+        ssh = try c.decodeIfPresent(SSHTunnelSettings.self, forKey: .ssh) ?? d.ssh
         viewOnly = v(.viewOnly, d.viewOnly)
         sharedClipboard = v(.sharedClipboard, d.sharedClipboard)
         cursorMode = v(.cursorMode, d.cursorMode)
@@ -240,6 +244,8 @@ public struct ScreenGroup: Codable, Sendable, Identifiable, Equatable, Hashable 
     public var id: UUID = UUID()
     public var name: String
     public var symbolName: String = "folder"
+    /// Last edit, so merges keep the newest rename and an undone deletion beats its tombstone.
+    public var modifiedAt = Date()
     public init(name: String, symbolName: String = "folder") {
         self.name = name
         self.symbolName = symbolName
@@ -250,6 +256,7 @@ public struct ScreenGroup: Codable, Sendable, Identifiable, Equatable, Hashable 
         id = ((try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil) ?? UUID()
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil) ?? "Group"
         symbolName = ((try? c.decodeIfPresent(String.self, forKey: .symbolName)) ?? nil) ?? "folder"
+        modifiedAt = ((try? c.decodeIfPresent(Date.self, forKey: .modifiedAt)) ?? nil) ?? .distantPast
     }
 }
 

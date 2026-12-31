@@ -365,3 +365,33 @@ import Testing
 func reflectDecodeTile(_ d: RectDecoder, _ tile: RFBRect, _ r: inout ZRLEReader) throws {
     try d.decodeZRLETileForTesting(tile, &r)
 }
+
+#if canImport(ImageIO)
+import ImageIO
+import CoreGraphics
+
+@Suite struct TightJPEGHardeningTests {
+    static func encode(_ type: String, width: Int, height: Int) -> [UInt8] {
+        let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue)!
+        ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let data = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(data as CFMutableData, type as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
+        CGImageDestinationFinalize(dest)
+        return [UInt8](data as Data)
+    }
+
+    @Test func acceptsJPEGOfTheRectangleSize() {
+        let px = RectDecoder.decodeJPEG(Self.encode("public.jpeg", width: 8, height: 4), width: 8, height: 4)
+        #expect(px?.count == 32)
+    }
+
+    @Test func rejectsOtherFormatsAndWrongSizes() {
+        #expect(RectDecoder.decodeJPEG(Self.encode("public.png", width: 8, height: 4), width: 8, height: 4) == nil)
+        #expect(RectDecoder.decodeJPEG(Self.encode("public.jpeg", width: 16, height: 16), width: 8, height: 4) == nil)
+        #expect(RectDecoder.decodeJPEG([0xFF, 0xD8], width: 1, height: 1) == nil)
+    }
+}
+#endif

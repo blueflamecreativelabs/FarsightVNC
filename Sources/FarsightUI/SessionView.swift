@@ -11,10 +11,14 @@ public struct SessionView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     let session: RemoteSession
     @State private var started = false
     @State private var clipboard: ClipboardBridge?
     @State private var showStats = false
+    @State private var dismissedUnencryptedHUD = false
     @State private var confirmingDisconnect = false
     /// macOS: send every shortcut (⌘H, ⌘M, ⌘W…) to the remote computer.
     @State private var captureKeyboard = false
@@ -35,12 +39,17 @@ public struct SessionView: View {
                 started = true
                 let bridge = ClipboardBridge()
                 bridge.attach(to: session)
+                bridge.setActive(isFrontmost)
                 clipboard = bridge
                 await session.connect()
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { session.checkConnection() }
+                clipboard?.setActive(isFrontmost)
             }
+            #if os(macOS)
+            .onChange(of: controlActiveState) { _, _ in clipboard?.setActive(isFrontmost) }
+            #endif
             .onDisappear {
                 clipboard?.detach()
                 saveThumbnail()
@@ -59,12 +68,21 @@ public struct SessionView: View {
             #endif
     }
 
+    /// Clipboard sync runs only while this session is what the user is looking at.
+    private var isFrontmost: Bool {
+        #if os(macOS)
+        return controlActiveState == .key && scenePhase != .background
+        #else
+        return scenePhase == .active
+        #endif
+    }
+
     @ViewBuilder private var content: some View {
         switch session.state {
         case .idle, .connecting:
             VStack(spacing: Space.l) {
                 BrandMark(size: 56).foregroundStyle(Color.horizon)
-                    .symbolEffect(.pulse, options: .repeating)
+                    .modifier(Pulsing())
                 if case .connecting(let m) = session.state {
                     Text(m).font(.callout).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
                 }
@@ -79,6 +97,7 @@ public struct SessionView: View {
         case .needsCredentials(let needsUser, let message):
             CredentialPrompt(host: session.target.displayName, needsUsername: needsUser, message: message,
                              initialUsername: session.screen.username, canRemember: session.target.isSaved,
+                             unencrypted: !session.screen.ssh.enabled,
                              submit: { user, pass, remember in
                                  Task { await session.connect(username: user, password: pass, remember: remember) }
                              }, cancel: { dismiss() })
@@ -142,11 +161,19 @@ public struct SessionView: View {
             if session.viewOnly {
                 HUDCapsule { Label("Observing: your input isn't sent", systemImage: "eye") }
             }
+            if !session.screen.ssh.enabled && !dismissedUnencryptedHUD {
+                HUDCapsule {
+                    Label("Not encrypted", systemImage: "lock.open")
+                    Button { dismissedUnencryptedHUD = true } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).accessibilityLabel("Dismiss")
+                }
+                .help("This session isn't encrypted. Turn on an SSH tunnel in this computer's settings to protect it.")
+            }
             #if os(macOS)
             if captureKeyboard {
                 HUDCapsule {
                     Label("All shortcuts go to \(session.title)", systemImage: "keyboard")
-                    Text("Press ⌃⌥⌘ to release").foregroundStyle(.secondary)
+                    Text("Press and let go of ⌃⌥⌘ to release").foregroundStyle(.secondary)
                 }
             }
             #endif
@@ -160,8 +187,8 @@ public struct SessionView: View {
             }
         }
         .padding(.top, Space.s)
-        .animation(Motion.overlay, value: session.viewOnly)
-        .animation(Motion.overlay, value: captureKeyboard)
+        .motion(Motion.overlay, value: session.viewOnly)
+        .motion(Motion.overlay, value: captureKeyboard)
     }
 
     private func requestDisconnect() {
@@ -258,7 +285,7 @@ struct StatsOverlay: View {
             if !top.isEmpty { row("Encodings", top.map { "\($0.key)" }.joined(separator: ", ")) }
         }
         .padding(Space.s)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .hudBackground(in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 

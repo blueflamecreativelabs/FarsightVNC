@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds FarsightVNC.app (macOS) from the Swift package.
 # Usage: scripts/make-app.sh [debug|release]   → build/FarsightVNC.app
-# Set SIGN_IDENTITY="Developer ID Application: …" to sign with the hardened runtime and the
-# app's entitlements; otherwise the app is ad-hoc signed for local use.
+# Set SIGN_IDENTITY="Developer ID Application: …" to sign with the hardened runtime and
+# FarsightVNC-Direct.entitlements (no iCloud or Keychain groups: those need a provisioning
+# profile, so use the Xcode project for them); otherwise the app is ad-hoc signed for local use.
 set -eu
 CONFIG="${1:-release}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,7 +31,7 @@ fi
 
 if [ -n "${SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp \
-    --entitlements "$ROOT/Apps/macOS/FarsightVNC.entitlements" --sign "$SIGN_IDENTITY" "$APP"
+    --entitlements "$ROOT/Apps/macOS/FarsightVNC-Direct.entitlements" --sign "$SIGN_IDENTITY" "$APP"
 else
   # Ad-hoc signature so Gatekeeper and the Keychain accept the local build.
   codesign --force --sign - "$APP"

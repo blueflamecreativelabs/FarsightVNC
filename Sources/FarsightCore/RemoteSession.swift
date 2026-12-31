@@ -110,6 +110,8 @@ public final class RemoteSession: Identifiable {
     private var lastCredentials: RFBCredentials?
     private var client: RFBClient?
     private var tunnel: SSHTunnel?
+    /// The tunnel being started right now, so Cancel can stop it mid-handshake.
+    private var startingTunnel: SSHTunnel?
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var inputTask: Task<Void, Never>?
@@ -125,6 +127,8 @@ public final class RemoteSession: Identifiable {
     /// exactly the order the user produced them.
     private enum Input: Sendable {
         case pointer(x: Int, y: Int, buttons: UInt8)
+        /// A run of pointer moves, collapsed to its latest position (see `PointerCoalescer`).
+        case pointerMove(Int)
         case scroll(RFBClient.ScrollDirection, x: Int, y: Int, steps: Int)
         case key(UInt32, down: Bool)
         case tap(UInt32, modifiers: [UInt32])
@@ -205,11 +209,19 @@ public final class RemoteSession: Identifiable {
 
     /// Supplies the SSH password (optionally saving it in the Keychain) and connects.
     public func provideSSHPassword(_ password: String, remember: Bool) async {
-        sshPasswordOverride = password
-        if remember, target.isSaved { try? credentialStore?.setSSHPassword(password, for: screen.id) }
+        sshPassword = password
+        if remember, target.isSaved {
+            do { try credentialStore?.setSSHPassword(password, for: screen.id) }
+            catch { transferStatus = error.localizedDescription }
+        }
         await connect()
     }
-    private var sshPasswordOverride: String?
+    /// An SSH password supplied up front (e.g. `ssh://user:pass@host`), used for this session only.
+    public func presetSSHPassword(_ password: String) { sshPassword = password }
+
+    /// The SSH password typed at the prompt, kept in memory for this session only so
+    /// reconnects don't ask again. Cleared when it's rejected.
+    private var sshPassword: String?
 
     /// Returns true when connected.
     private func establish(credentials creds: RFBCredentials, status: String) async -> Bool {
@@ -250,7 +262,8 @@ public final class RemoteSession: Identifiable {
             case .credentialsRequired(let needsUser):
                 state = .needsCredentials(needsUsername: needsUser, message: nil)
             case .authenticationFailed(let reason):
-                state = .needsCredentials(needsUsername: screen.authMethod == .macUser || creds.username != nil, message: reason)
+                state = .needsCredentials(needsUsername: screen.authMethod == .macUser || creds.username != nil,
+                                          message: Self.signInFailureMessage(serverReason: reason, name: target.displayName))
             default:
                 state = .disconnected(ConnectionErrorCopy.describe(error, name: target.displayName))
             }
@@ -261,9 +274,15 @@ public final class RemoteSession: Identifiable {
             switch error {
             case .unknownHostKey(let prompt): state = .needsHostKeyApproval(prompt)
             case .exited(let m) where m.contains("Permission denied") && screen.ssh.usePassword:
-                state = .needsSSHPassword(message: "The SSH password was not accepted.")
+                let hadPassword = sshPassword != nil || credentialStore?.sshPassword(for: screen.id) != nil
+                sshPassword = nil
+                state = .needsSSHPassword(message: hadPassword && !m.contains("password required")
+                                          ? "The SSH password was not accepted." : nil)
             default: state = .disconnected(error.localizedDescription)
             }
+            return false
+        } catch is CancellationError {
+            newTunnel?.stop()
             return false
         } catch {
             newTunnel?.stop()
@@ -271,6 +290,20 @@ public final class RemoteSession: Identifiable {
             state = .disconnected(ConnectionErrorCopy.describe(error, name: target.displayName))
             return false
         }
+    }
+
+    /// The server's failure text is attacker-controlled: keep it short, strip control and
+    /// bidi characters, and attribute it so it can't pose as Farsight's own instructions.
+    nonisolated static func signInFailureMessage(serverReason: String?, name: String) -> String {
+        let base = "The password or account name wasn't accepted."
+        guard let raw = serverReason else { return base }
+        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.filter { u in
+            !CharacterSet.controlCharacters.contains(u) && !(0x202A...0x202E).contains(u.value)
+                && !(0x2066...0x2069).contains(u.value) && u.value != 0x200E && u.value != 0x200F
+        })).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return base }
+        let short = cleaned.count > 120 ? String(cleaned.prefix(120)) + "…" : cleaned
+        return "\(base) Message from \(name): “\(short)”"
     }
 
     private func inferPlatform(from info: RFBServerInfo) {
@@ -289,10 +322,15 @@ public final class RemoteSession: Identifiable {
         }
         let (stream, continuation) = AsyncStream.makeStream(of: Input.self, bufferingPolicy: .unbounded)
         input = continuation
+        let moves = PointerCoalescer()
+        pointerMoves = moves
+        lastButtons = 0
         inputTask = Task {
             for await i in stream {
                 switch i {
                 case .pointer(let x, let y, let b): await client.sendPointer(x: x, y: y, buttons: b)
+                case .pointerMove(let id):
+                    if let p = moves.take(id) { await client.sendPointer(x: p.x, y: p.y, buttons: p.buttons) }
                 case .scroll(let d, let x, let y, let n): await client.scroll(d, x: x, y: y, steps: n)
                 case .key(let k, let down): await client.sendKey(k, down: down)
                 case .tap(let k, let mods): await client.tapKey(k, modifiers: mods)
@@ -319,18 +357,22 @@ public final class RemoteSession: Identifiable {
                                          username: screen.ssh.username.ifEmpty(screen.username))
             opts.sshPort = screen.ssh.port
             opts.targetPort = screen.port
-            // Keys named by a link are honoured only for computers the user saved.
+            // Keys named by a link are honoured only for computers the user saved, and unsaved
+            // computers see no identities beyond what Farsight passes.
             if let name = screen.ssh.keyName, target.isSaved { opts.privateKey = credentialStore?.sshKey(named: name) }
+            opts.restrictIdentities = !target.isSaved
             if screen.ssh.usePassword {
-                guard let pw = sshPasswordOverride ?? credentialStore?.sshPassword(for: screen.id) else {
+                guard let pw = sshPassword ?? credentialStore?.sshPassword(for: screen.id) else {
                     throw SSHTunnelError.exited("Permission denied (password required)")
                 }
                 opts.password = pw
             }
-            sshPasswordOverride = nil
             state = .connecting("Opening a secure tunnel to \(opts.sshHost)…")
             let tunnel = SSHTunnel(options: opts)
+            startingTunnel = tunnel
+            defer { if startingTunnel === tunnel { startingTunnel = nil } }
             let socket = try await tunnel.start()
+            guard gen == generation else { tunnel.stop(); throw CancellationError() }
             let t = NetworkTransport(unixSocketPath: socket)
             do { try await t.open() } catch { tunnel.stop(); throw error }
             return (t, tunnel)
@@ -358,13 +400,7 @@ public final class RemoteSession: Identifiable {
     private func handle(_ event: RFBEvent, client: RFBClient) {
         switch event {
         case .frameReady:
-            // Take the frame, render it, and let it go: the decoder's buffer stays uniquely
-            // owned, so later updates don't have to copy it.
-            guard let f = client.frames.take() else { return }
-            frameCount += 1
-            #if canImport(CoreGraphics)
-            image = f.framebuffer.makeCGImage()
-            #endif
+            renderPendingFrame(client: client)
         case .framebufferResized(let w, let h):
             info?.width = w; info?.height = h
             framebufferBounds = RFBRect(x: 0, y: 0, width: w, height: h)
@@ -397,6 +433,39 @@ public final class RemoteSession: Identifiable {
         }
     }
 
+    /// Converts the latest decoded frame to an image off the main actor (a 4K frame is ~33 MB
+    /// to copy), one at a time. Frames that arrive meanwhile wait in the slot and are coalesced,
+    /// so a slow display never builds a backlog.
+    private func renderPendingFrame(client: RFBClient) {
+        guard !isRenderingFrame, let f = client.frames.take() else { return }
+        isRenderingFrame = true
+        let gen = generation
+        Task { [weak self] in
+            #if canImport(CoreGraphics)
+            let rendered = await Self.render(f.framebuffer)
+            #endif
+            guard let self else { return }
+            self.isRenderingFrame = false
+            if self.generation == gen {
+                self.frameCount += 1
+                #if canImport(CoreGraphics)
+                self.image = rendered?.image
+                #endif
+            }
+            // Whatever connection is current now may have a frame waiting (and, because its
+            // slot is full, won't announce another one).
+            if let current = self.client { self.renderPendingFrame(client: current) }
+        }
+    }
+    private var isRenderingFrame = false
+
+    #if canImport(CoreGraphics)
+    private struct RenderedImage: @unchecked Sendable { let image: CGImage }
+    private nonisolated static func render(_ fb: Framebuffer) async -> RenderedImage? {
+        fb.makeCGImage().map(RenderedImage.init)
+    }
+    #endif
+
     /// Re-establishes a dropped connection with the credentials that worked, backing off.
     private func scheduleReconnect(credentials: RFBCredentials, reason: RFBError?) {
         reconnectTask?.cancel()
@@ -407,8 +476,11 @@ public final class RemoteSession: Identifiable {
                 let ok = await self.establish(credentials: credentials,
                                               status: "Connection lost. Reconnecting (attempt \(attempt) of \(Self.maxReconnectAttempts))…")
                 if ok || Task.isCancelled { return }
-                if case .needsCredentials = self.state { return }
-                if case .needsHostKeyApproval = self.state { return }
+                // States that need the user: stop retrying and leave the prompt up.
+                switch self.state {
+                case .needsCredentials, .needsHostKeyApproval, .needsSSHPassword: return
+                default: break
+                }
             }
             guard let self, !Task.isCancelled else { return }
             self.state = .disconnected(reason.map { ConnectionErrorCopy.describe($0, name: self.target.displayName) }
@@ -427,13 +499,27 @@ public final class RemoteSession: Identifiable {
 
     private func enqueue(_ i: Input) {
         guard !viewOnly, state == .connected else { return }
+        // Anything that isn't a plain move ends the current run of moves, so it stays ordered
+        // after them and later moves can't jump ahead of it.
+        pointerMoves?.seal()
         input?.yield(i)
     }
 
     public func pointer(x: Int, y: Int, buttons: UInt8) {
         let r = visibleRect
-        enqueue(.pointer(x: x + r.x, y: y + r.y, buttons: buttons))
+        let (px, py) = (x + r.x, y + r.y)
+        if buttons == lastButtons, let moves = pointerMoves {
+            // Plain move (or drag with unchanged buttons): on a slow link only the latest
+            // position matters, so moves collapse instead of queueing up and replaying.
+            guard !viewOnly, state == .connected else { return }
+            if let id = moves.offer(x: px, y: py, buttons: buttons) { input?.yield(.pointerMove(id)) }
+            return
+        }
+        lastButtons = buttons
+        enqueue(.pointer(x: px, y: py, buttons: buttons))
     }
+    private var pointerMoves: PointerCoalescer?
+    private var lastButtons: UInt8 = 0
 
     public func scroll(_ direction: RFBClient.ScrollDirection, x: Int, y: Int, steps: Int = 1) {
         let r = visibleRect
@@ -540,7 +626,9 @@ public final class RemoteSession: Identifiable {
         eventTask?.cancel(); eventTask = nil
         statsTask?.cancel(); statsTask = nil
         input?.finish(); input = nil
+        pointerMoves = nil
         inputTask?.cancel(); inputTask = nil
+        startingTunnel?.stop(); startingTunnel = nil
         let old = (client, tunnel)
         client = nil
         tunnel = nil
@@ -550,6 +638,39 @@ public final class RemoteSession: Identifiable {
     private static func shutDown(_ r: Resources) async {
         if let c = r.client { await c.disconnect() }
         r.tunnel?.stop()
+    }
+}
+
+/// Collapses consecutive pointer moves into one pending position. The producer (main actor)
+/// offers moves; the input task takes them when it reaches the run's marker in the queue.
+final class PointerCoalescer: @unchecked Sendable {
+    struct Position: Equatable { var x: Int; var y: Int; var buttons: UInt8 }
+    private let lock = NSLock()
+    private var pending: [Int: Position] = [:]
+    private var openRun: Int?
+    private var nextID = 0
+
+    /// Records a move. Returns a new run id when a marker must be queued, nil when the move
+    /// was folded into a run that is already queued.
+    func offer(x: Int, y: Int, buttons: UInt8) -> Int? {
+        lock.withLock {
+            let p = Position(x: x, y: y, buttons: buttons)
+            if let open = openRun { pending[open] = p; return nil }
+            nextID += 1
+            pending[nextID] = p
+            openRun = nextID
+            return nextID
+        }
+    }
+
+    /// Closes the current run: later moves start a new one, queued behind whatever comes next.
+    func seal() { lock.withLock { openRun = nil } }
+
+    func take(_ id: Int) -> Position? {
+        lock.withLock {
+            if openRun == id { openRun = nil }
+            return pending.removeValue(forKey: id)
+        }
     }
 }
 

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	Entitlements for scripts/make-app.sh (Developer ID builds without a provisioning profile).
+	iCloud containers and Keychain access groups are restricted entitlements: without an
+	embedded profile that grants them, AMFI kills the app at launch. Those builds store the
+	library locally; use the Xcode project (project.yml) for iCloud-enabled builds.
+	-->
+</dict>
+</plist>

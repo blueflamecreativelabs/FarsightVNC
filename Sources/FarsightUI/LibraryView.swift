@@ -229,6 +229,7 @@ struct ScreenCard: View {
     var isSelected = false
     var isOnline = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let thumbs = ThumbnailStore.shared
 
     private static let inner = Radius.md, padding = Space.s
@@ -271,8 +272,8 @@ struct ScreenCard: View {
         .background(RoundedRectangle(cornerRadius: Radius.concentric(inner: Self.inner, padding: Self.padding), style: .continuous)
             .fill(.background.secondary)
             .shadow(color: .black.opacity(hovering ? 0.15 : 0), radius: 8, y: 2))
-        .scaleEffect(hovering ? 1.02 : 1)
-        .animation(Motion.hover, value: hovering)
+        .scaleEffect(hovering && !reduceMotion ? 1.02 : 1)
+        .motion(Motion.hover, value: hovering)
         .onHover { hovering = $0 }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
@@ -445,7 +446,7 @@ struct UndoToast: View {
             .font(.callout)
             .padding(.bottom, Space.xl)
             .transition(.move(edge: .bottom).combined(with: .opacity))
-            .animation(Motion.overlay, value: model.lastDeletion)
+            .motion(Motion.overlay, value: model.lastDeletion)
         }
     }
 }
@@ -459,8 +460,11 @@ struct LinkConfirmationView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
-            Label("Open this connection?", systemImage: "link").font(.title3.bold())
-            Text("A link asked Farsight to connect to a computer that isn't in your library. Only continue if you trust where the link came from.")
+            Label(link.isSaved ? "Connect to “\(link.screen.name)”?" : "Open this connection?", systemImage: "link")
+                .font(.title3.bold())
+            Text(link.isSaved
+                 ? "A link asked Farsight to connect to a computer in your library, using its saved sign-in. Only continue if you opened this link yourself."
+                 : "A link asked Farsight to connect to a computer that isn't in your library. Only continue if you trust where the link came from.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.s) {
                 row("Computer", link.screen.ssh.enabled ? "\(link.screen.ssh.host)" : link.screen.address)
@@ -471,23 +475,25 @@ struct LinkConfirmationView: View {
                 if link.url.observe { row("Mode", "Observe only") }
             }
             .font(.callout)
-            if link.screen.ssh.enabled {
-                Label("Your SSH keys and agent identities may be offered to this server.", systemImage: "key")
+            if !link.isSaved && link.screen.ssh.enabled {
+                Label("Farsight won't offer your SSH keys to this server; you'll be asked for a password if it needs one.", systemImage: "key")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if link.url.password != nil {
+            if !link.screen.ssh.enabled { UnencryptedNotice() }
+            if link.url.password != nil && !link.isSaved {
                 Label("The link contains a password. Links can be seen by others; prefer saving the computer instead.", systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(Color.warningText)
             }
             HStack {
                 Spacer()
+                // A link is untrusted input: Return cancels, connecting takes a deliberate click.
                 Button("Cancel", role: .cancel) { model.pendingLink = nil; dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                    .keyboardShortcut(.defaultAction)
                 Button("Connect") {
                     dismiss()
                     if let s = model.confirmPendingLink() { present(s) }
                 }
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.bordered)
             }
         }
         .padding(Space.xl)
