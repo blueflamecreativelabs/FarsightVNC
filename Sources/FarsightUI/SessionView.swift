@@ -28,6 +28,8 @@ public struct SessionView: View {
     @State private var explainingUnencrypted = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmingDisconnect = false
+    /// Set once Disconnect is confirmed, so the window closing afterwards doesn't ask again.
+    @State private var closing = false
     /// macOS: send every shortcut (⌘H, ⌘M, ⌘W…) to the remote computer.
     @State private var captureKeyboard = false
     @AppStorage(SettingsKey.showShortcutBar) private var showShortcutBar = true
@@ -280,14 +282,21 @@ public struct SessionView: View {
         .motion(Motion.overlay, value: clipboard?.hasPendingRemote)
     }
 
-    private func requestDisconnect() {
+    /// Returns false when there is nothing to confirm (already disconnecting, or not
+    /// connected), so a window close goes straight through.
+    @discardableResult
+    private func requestDisconnect() -> Bool {
+        guard !closing, session.isConnected else { return false }
         // Locking or logging out the remote computer always asks, even with confirmation off:
         // a window-close click shouldn't be able to end someone's remote session unannounced.
         if confirmDisconnect || session.screen.disconnectAction != .nothing { confirmingDisconnect = true }
         else { disconnectNow() }
+        return true
     }
 
     private func disconnectNow() {
+        guard !closing else { return }
+        closing = true
         saveThumbnail()
         Task { await session.disconnect(); dismiss() }
     }
