@@ -50,7 +50,7 @@ scripts/make-app.sh                 # → build/FarsightVNC.app (registers URL s
 swift run farsight help             # CLI
 ```
 
-Without a signing certificate, every build looks like a new app to the Keychain, which then asks for your login password before using a saved password. Run `scripts/make-local-signing-cert.sh` once: it creates a self-signed "Farsight Local Signing" certificate in your login keychain, `make-app.sh` signs with it from then on, and **Always Allow** keeps working across rebuilds.
+Signing matters for saved passwords: the login keychain recognises an app across rebuilds only by its developer team. `make-app.sh` signs with your **Apple Development** certificate when you have one (free with any Apple ID: Xcode → Settings → Accounts → Manage Certificates → + → Apple Development), so **Always Allow** sticks. Ad-hoc builds ask for your login password again after every rebuild.
 
 **iPhone, iPad and Vision Pro:** generate the Xcode project with [XcodeGen](https://github.com/yonaskolb/XcodeGen), then pick your team and run.
 
