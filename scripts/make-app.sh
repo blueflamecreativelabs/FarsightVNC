@@ -3,8 +3,8 @@
 # Usage: scripts/make-app.sh [debug|release]   → build/FarsightVNC.app
 # Set SIGN_IDENTITY="Developer ID Application: …" to sign with the hardened runtime and
 # FarsightVNC-Direct.entitlements (no iCloud or Keychain groups: those need a provisioning
-# profile, so use the Xcode project for them). Otherwise it is signed with the local identity
-# from scripts/make-local-signing-cert.sh when present, or ad-hoc.
+# profile, so use the Xcode project for them). Otherwise it is signed with your Apple
+# Development identity when you have one (see below), or ad-hoc.
 set -eu
 CONFIG="${1:-release}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,17 +30,18 @@ else
   cp "$ROOT/Apps/macOS/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 fi
 
-LOCAL_IDENTITY="${LOCAL_SIGN_IDENTITY:-Farsight Local Signing}"
+# An Apple Development identity (free with any Apple ID: Xcode → Settings → Accounts →
+# Manage Certificates) carries a team ID. The login keychain keys "Always Allow" to that team,
+# so saved passwords stay available across rebuilds. Self-signed and ad-hoc signatures have
+# no team, so the keychain tracks each build by its hash and asks again after every rebuild.
+DEV_IDENTITY="${DEV_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
+  | sed -n 's/.*\([0-9A-F]\{40\}\) "Apple Development: .*/\1/p' | head -n 1)}"
 if [ -n "${SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/Apps/macOS/FarsightVNC-Direct.entitlements" --sign "$SIGN_IDENTITY" "$APP"
-elif security find-certificate -c "$LOCAL_IDENTITY" >/dev/null 2>&1; then
-  # Same certificate every build (scripts/make-local-signing-cert.sh), so the Keychain keeps
-  # recognising the app and "Always Allow" sticks across rebuilds.
-  codesign --force --sign "$LOCAL_IDENTITY" "$APP"
+elif [ -n "$DEV_IDENTITY" ]; then
+  codesign --force --sign "$DEV_IDENTITY" "$APP"
 else
-  # Ad-hoc signature: runs locally, but every build looks new to the Keychain, which asks for
-  # your login password again. Run scripts/make-local-signing-cert.sh once to avoid that.
   codesign --force --sign - "$APP"
 fi
 codesign --verify --strict "$APP"
