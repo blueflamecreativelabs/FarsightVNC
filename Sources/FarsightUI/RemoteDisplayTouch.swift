@@ -10,7 +10,7 @@ struct RemoteDisplay: UIViewRepresentable {
     /// On touch devices: whether the on-screen keyboard is shown. A hardware keyboard always
     /// works; the software keyboard only appears when the user asks for it.
     @Binding var captureKeyboard: Bool
-    var onCloseRequest: () -> Void = {}
+    var onCloseRequest: () -> Bool = { false }
     @AppStorage(SettingsKey.trackpadSpeed) private var trackpadSpeed = 1.6
 
     func makeUIView(context: Context) -> TouchDisplayView {

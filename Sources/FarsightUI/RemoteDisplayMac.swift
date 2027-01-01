@@ -8,7 +8,8 @@ import FarsightRFB
 struct RemoteDisplay: NSViewRepresentable {
     let session: RemoteSession
     @Binding var captureKeyboard: Bool
-    var onCloseRequest: () -> Void = {}
+    /// Asked when the user closes the window; returns false to let the window close normally.
+    var onCloseRequest: () -> Bool = { false }
 
     func makeNSView(context: Context) -> RemoteDisplayNSView {
         let v = RemoteDisplayNSView()
@@ -42,7 +43,8 @@ final class RemoteDisplayNSView: NSView {
     /// Send every shortcut to the remote computer (explicit "keyboard capture").
     var captureAll = false
     var onCaptureChange: (Bool) -> Void = { _ in }
-    var onCloseRequest: () -> Void = {}
+    /// Returns true when it took over the close (e.g. to confirm Disconnect).
+    var onCloseRequest: () -> Bool = { false }
     private var resignObserver: NSObjectProtocol?
     /// The remote button the primary mouse button is currently pressing (1, or 4 for ⌃-click).
     private var primaryBit: UInt8 = 0
@@ -110,7 +112,16 @@ final class RemoteDisplayNSView: NSView {
     }
 
 
-    @objc private func closeButtonPressed(_ sender: Any?) { onCloseRequest() }
+    /// `performClose` (which SwiftUI's `dismiss()` and File ▸ Close use) clicks this button
+    /// too, so a close that is already confirmed must go through to the window unchanged.
+    @objc private func closeButtonPressed(_ sender: Any?) {
+        guard !onCloseRequest() else { return }
+        if let action = originalCloseAction {
+            NSApp.sendAction(action, to: originalCloseTarget, from: sender)
+        } else {
+            window?.close()
+        }
+    }
 
     func render(image: CGImage?, visible: RFBRect, frameCount: Int) {
         guard let image else { return }
@@ -298,7 +309,8 @@ final class RemoteDisplayNSView: NSView {
         let mods = e.modifierFlags.intersection([.command, .shift, .control, .option])
         let key = e.charactersIgnoringModifiers?.lowercased() ?? ""
         if !captureAll {
-            if mods == .command && key == "w" { onCloseRequest(); return true }
+            // Not taken over: leave ⌘W to File ▸ Close rather than sending it to the remote.
+            if mods == .command && key == "w" { return onCloseRequest() }
             if mods == .command && Self.appShortcuts.contains(key) { return false }
             if mods == [.command, .control] && key == "f" { return false }
             if mods == [.control, .shift] && Int(key) != nil { return false }
